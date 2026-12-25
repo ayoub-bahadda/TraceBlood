@@ -1,0 +1,259 @@
+/// The HTTP side: takes traces in, and answers the questions the app asks.
+namespace traceblood
+
+priv const SPANS: u32 = 1
+priv const STATE: u32 = 2
+priv const LIST: u32 = 3
+priv const ONE: u32 = 4
+priv const PAGE: u32 = 5
+priv const APP_JS: u32 = 6
+priv const ORGAN_JS: u32 = 7
+priv const STYLE: u32 = 8
+priv const MARK: u32 = 9
+
+pub const MAX_BODY: u64 = 16777216
+/// A small body can unpack to a huge one.
+priv const MAX_UNPACKED: u64 = 67108864
+
+/// Times are microseconds and dates are milliseconds: both are exact in JavaScript.
+@derive(std.Json) pub struct Node { name: str, kind: str, version: str, per_minute: u64, p95: u64, was_p95: u64, failed: u64, was_failed: u64 }
+@derive(std.Json) pub struct Link { from: str, to: str, per_minute: u64 }
+@derive(std.Json) pub struct Case { id: u64, since: u64, until: u64, finding: Finding }
+@derive(std.Json) pub struct State {
+    now: u64
+    nodes: Vec<Node>
+    links: Vec<Link>
+    /// Requests seen in the time compared with, and how many are needed.
+    before: u64
+    per_minute: u64
+    was_per_minute: u64
+    open: Option<Case>
+    past: Vec<Case>
+    spans: u64
+    repeated: u64
+    waiting: u64
+}
+@derive(std.Json) pub struct Row { trace: str, service: str, name: str, at: u64, took: u64, failed: bool, spans: u64, error: str }
+@derive(std.Json) pub struct Step { id: str, parent: str, service: str, version: str, name: str, kind: str, peer: str, from: u64, took: u64, failed: bool, error: str, attrs: Vec<Attr> }
+@derive(std.Json) pub struct Whole { trace: str, at: u64, took: u64, steps: Vec<Step> }
+
+pub struct Wanted { service: str = "", only: str = "", limit: u64 = 100 }
+
+pub service Keeper {
+    fn take(move spans: Vec<Span>) -> Taken fails { kv.Error }
+    fn state() -> State
+    fn list(want: Wanted) -> Vec<Row>
+    fn trace(id: str) -> Option<Whole> fails { kv.Error }
+    /// Once a second. False when the disk can no longer be trusted and the process should restart.
+    fn tick(keep: u64) -> bool
+}
+
+priv fn case_of(i: Incident) -> Case { Case { id: i.id / 1000000, since: i.since / 1000000, until: i.until / 1000000, finding: i.finding.clone() } }
+
+/// Requests a minute, given how long the window really covers.
+priv fn per_minute(n: u64, sums: Vec<Sum>, window: u64, now: u64) -> u64 {
+    if sums.is_empty() { return 0 }
+    let secs = std.num.clamp<u64>(now.saturating_sub(sums[0].start) / 1000000000, 1, window)
+    n * 60 / secs
+}
+
+pub fn Store.state(s: Store, now: u64) -> State {
+    let old = s.before(now)
+    let new = s.current(now)
+    let was = health(old)
+    let nodes: Vec<Node> = []
+    let is_now = health(new)
+    for h in is_now {
+        let w = was.find({ x => x.node == h.node }) ?? Health {}
+        nodes.push(Node {
+            name: h.node.clone(), kind: if w.kind == "service" { "service" } else { h.kind.clone() }, version: h.version.clone(), per_minute: per_minute(h.calls, new, s.window.now + 3, now)
+            p95: h.p95 / 1000, was_p95: w.p95 / 1000, failed: h.failed, was_failed: w.failed
+        })
+    }
+    // What is quiet now is still part of the body.
+    for w in was {
+        if is_now.any({ h => h.node == w.node }) { continue }
+        nodes.push(Node { name: w.node.clone(), kind: w.kind.clone(), version: w.version.clone(), per_minute: 0, p95: 0, was_p95: w.p95 / 1000, failed: 0, was_failed: w.failed })
+    }
+    let links: Vec<Link> = []
+    let calls = Map.new<str, u64>()
+    for x in new { for e in x.edges { let _ = calls.update_or_insert("${e.from}\n${e.to}", { => e.calls }, { mut n => n += e.calls }) } }
+    let seen = Set.new<str>()
+    for x in new { for e in x.edges { add_link(e, calls, new, s.window.now + 3, now, mut seen, mut links) } }
+    for x in old { for e in x.edges { add_link(e, calls, new, s.window.now + 3, now, mut seen, mut links) } }
+    State {
+        now: now / 1000000, nodes, links, before: old.len(), per_minute: per_minute(new.len(), new, s.window.now + 3, now), was_per_minute: pace(old) * 60 / 1000
+        open: if s.incident is .Some(i) { .Some(case_of(i)) } else { .None }
+        past: s.past.map({ i => case_of(i) }), spans: s.stored, repeated: s.repeated, waiting: s.live.len()
+    }
+}
+
+priv fn add_link(e: Edge, calls: Map<str, u64>, new: Vec<Sum>, window: u64, now: u64, mut seen: Set<str>, mut links: Vec<Link>) {
+    let k = "${e.from}\n${e.to}"
+    if !seen.insert(k.clone()) { return }
+    links.push(Link { from: e.from.clone(), to: e.to.clone(), per_minute: per_minute(calls.lookup(k) ?? 0, new, window, now) })
+}
+
+pub fn Store.list(s: Store, want: Wanted) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let i = s.sums.len()
+    while i > 0 && out.len() < want.limit {
+        i -= 1
+        let x = s.sums[i]
+        if want.only == "failed" && !x.failed { continue }
+        if !want.service.is_empty() && !x.parts.any({ p => p.node == want.service }) { continue }
+        out.push(Row {
+            trace: x.trace.clone(), service: x.service.clone(), name: x.name.clone(), at: x.start / 1000000, took: x.dur / 1000, failed: x.failed, spans: x.spans
+            error: if x.origins.is_empty() { "" } else { "${x.origins[0].node}: ${x.origins[0].error}" }
+        })
+    }
+    if want.only == "slow" { out.sort_by({ a, b => b.took.cmp(a.took) }) }
+    out
+}
+
+pub fn Store.whole(s: Store, id: str) -> Option<Whole> needs { std.sys.Fs } fails { kv.Error } {
+    let spans = s.trace(id)?
+    if spans.is_empty() { return .None }
+    let first = spans[0].start
+    let end = first
+    for x in spans { end = std.num.max<u64>(end, x.start + x.dur) }
+    .Some(Whole { trace: id.clone(), at: first / 1000000, took: (end - first) / 1000, steps: spans.map({ x => Step {
+        id: x.id.clone(), parent: x.parent.clone(), service: x.service.clone(), version: x.version.clone(), name: x.name.clone(), kind: x.kind.clone(), peer: x.peer.clone()
+        from: (x.start - first) / 1000, took: x.dur / 1000, failed: x.failed, error: x.error.clone(), attrs: x.attrs.clone()
+    } }) })
+}
+
+pub fn unix_now() -> u64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns, 0).to_u64() }
+
+// What runs while the store is locked hands failures out as values.
+priv fn take_in(mut s: Store, spans: Vec<Span>, now: u64) -> Result<Taken, kv.Error> needs { std.sys.Fs } { try s.take(spans.clone(), now) }
+priv fn whole_of(s: Store, id: str) -> Result<Option<Whole>, kv.Error> needs { std.sys.Fs } { try s.whole(id) }
+priv fn tick_all(mut s: Store, keep: u64, now: u64) -> Result<(), kv.Error> needs { std.sys.Fs } {
+    try {
+        s.tick(now)?
+        let _ = s.forget(keep, now)?
+        ()
+    }
+}
+
+priv fn open_shared(dir: str, window: Window) -> std.sync.Shared<std.sync.Mutex<Store>> needs { std.sys.Fs, std.sys.Clock } fails { kv.Error } {
+    std.sync.Shared.new_mutex<Store>(Store.open(dir, window, unix_now())?)
+}
+
+priv fn close_shared(move store: std.sync.Shared<std.sync.Mutex<Store>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move store, { move s => Store.close(move s) })
+}
+
+pub layer KeepOnDisk(dir: str, window: Window): Keeper needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { kv.Error } {
+    let store: std.sync.Shared<std.sync.Mutex<Store>> = open_shared(dir, window)?
+    defer close_shared(move store)
+
+    fn take(move spans: Vec<Span>) -> Taken fails { kv.Error } {
+        let now = unix_now()
+        let r: Result<Taken, kv.Error> = std.sync.Shared.with_mutex(store, { mut s => take_in(mut s, spans, now) })
+        r?
+    }
+    fn state() -> State {
+        let now = unix_now()
+        std.sync.Shared.with_mutex(store, { mut s => s.state(now) })
+    }
+    fn list(want: Wanted) -> Vec<Row> { std.sync.Shared.with_mutex(store, { mut s => s.list(want) }) }
+    fn trace(id: str) -> Option<Whole> fails { kv.Error } {
+        let r: Result<Option<Whole>, kv.Error> = std.sync.Shared.with_mutex(store, { mut s => whole_of(s, id) })
+        r?
+    }
+    fn tick(keep: u64) -> bool {
+        let now = unix_now()
+        try {
+            let r: Result<(), kv.Error> = std.sync.Shared.with_mutex(store, { mut s => tick_all(mut s, keep, now) })
+            r?
+            true
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("traceblood: can't write to disk: $e")
+                false
+            }
+        }
+    }
+}
+
+/// Browsers let any web page send requests to this machine. Only pages served from here may ask.
+priv fn from_here(req: http.Request) -> bool {
+    let host = req.header("Host") ?? ""
+    let name = if host.starts_with("[") { host.clone() } else { host[0..host.find(":") ?? host.len()].clone() }
+    if name != "localhost" && name != "127.0.0.1" && !name.starts_with("[::1]") { return false }
+    if req.header("Origin") is .Some(o) { return o == "http://$host" }
+    true
+}
+
+priv fn say(status: u16, message: str) -> http.Response { http.Response.error_json(status, "refused", message) }
+
+/// One OTLP request. 200 only once everything in it is on disk.
+priv fn ingest(req: http.Request) -> http.Response needs { Keeper } {
+    let kind = req.header("Content-Type") ?? ""
+    if !kind.starts_with("application/x-protobuf") { return say(415, "send OTLP as application/x-protobuf") }
+    let packed = (req.header("Content-Encoding") ?? "") == "gzip"
+    let spans = try {
+        if packed {
+            let body = std.compress.gzip.decompress(req.body_bytes(), MAX_UNPACKED)?
+            read_request(otel.decode_export_trace_request(body.view_of())?)
+        } else {
+            read_request(otel.decode_export_trace_request(req.body_bytes())?)
+        }
+    } catch { _ => return say(400, "this is not an OTLP trace request") }
+    try {
+        let _ = Keeper.take(move spans)?
+        // An empty ExportTraceServiceResponse: everything was accepted.
+        http.Response.bytes(200, []).with_content_type("application/x-protobuf")
+    } catch {
+        // The sender keeps the batch and tries again.
+        e => say(503, "can't store this now: $e").with_header("Retry-After", "2")
+    }
+}
+
+/// The value of `name` in the query string.
+priv fn asked_for(req: http.Request, name: str) -> str {
+    for pair in http.parse_query_pairs(std.bytes.to_str(req.query()) ?? "") ?? [] { if pair.0 == name { return pair.1.clone() } }
+    ""
+}
+
+priv fn page(move body: str, kind: str) -> http.Response {
+    http.Response.text(200, move body).with_content_type(kind).with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+}
+
+pub layer Web: http.App needs { Keeper } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/traces", SPANS)?
+        b.add(.Get, "/api/state", STATE)?
+        b.add(.Get, "/api/traces", LIST)?
+        b.add(.Get, "/api/traces/{id}", ONE)?
+        b.add(.Get, "/", PAGE)?
+        b.add(.Get, "/app.js", APP_JS)?
+        b.add(.Get, "/organ.js", ORGAN_JS)?
+        b.add(.Get, "/style.css", STYLE)?
+        b.add(.Get, "/mark.svg", MARK)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if !from_here(req) { return say(403, "only pages from this address may ask") }
+        match req.route_id {
+            SPANS => ingest(req)
+            STATE => http.Response.json(200, Keeper.state())
+            LIST => http.Response.json(200, Keeper.list(Wanted { service: asked_for(req, "service"), only: asked_for(req, "only"), limit: 200 }))
+            ONE => {
+                let id = req.param(0) ?? ""
+                try {
+                    if Keeper.trace(id)? is .Some(t) { http.Response.json(200, t) } else { say(404, "no such trace") }
+                } catch { e => say(500, "can't read it: $e") }
+            }
+            PAGE => page(PAGE_HTML.clone(), "text/html; charset=utf-8")
+            APP_JS => page(PAGE_APP_JS.clone(), "text/javascript; charset=utf-8")
+            ORGAN_JS => page(PAGE_ORGAN_JS.clone(), "text/javascript; charset=utf-8")
+            STYLE => page(PAGE_STYLE.clone(), "text/css; charset=utf-8")
+            MARK => page(PAGE_MARK.clone(), "image/svg+xml")
+            _ => http.Response.status(404)
+        }
+    }
+}

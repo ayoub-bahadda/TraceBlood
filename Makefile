@@ -1,0 +1,33 @@
+# TraceBlood. Needs the Blood toolchain in package.blood and a C compiler.
+BLOOD ?= blood
+
+.PHONY: all check test build linux shop score crash load
+all: check test build
+
+check: src/assets.blood
+	$(BLOOD) check
+	$(BLOOD) lint
+
+test: src/assets.blood
+	$(BLOOD) test
+
+build: src/assets.blood
+	@mkdir -p build
+	$(BLOOD) build traceblood.main --release -o build/traceblood
+
+src/assets.blood: ui/index.html ui/app.js site/organ.js site/style.css site/mark.svg tools/python.sh tools/assets.sh
+	tools/assets.sh && touch $@
+
+# A Linux program, built and tested in Docker.
+linux:
+	docker build --output build/linux .
+
+# The demo shop. Needs `build/traceblood serve --now 15 --before 120` in another terminal.
+shop:
+	lab/shop/shop.sh
+score:
+	python3 lab/score.py
+crash:
+	python3 lab/crash.py
+load:
+	python3 lab/load.py

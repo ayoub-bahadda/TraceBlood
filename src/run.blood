@@ -1,0 +1,63 @@
+/// `traceblood run`: starts a Python app with OpenTelemetry attached, without changing the app or its
+/// packages. If that can't be done, the app starts all the same.
+namespace traceblood
+
+pub extern service ExecSys { fn exec(what: [u8]) -> i32 = "traceblood_exec" }
+
+/// Runs a small shell script and returns what it printed; its messages go to the terminal.
+priv fn shell(script: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone(), "traceblood"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.stderr = .Inherit
+    try { std.sys.Process.run_status(cmd)?.stdout.trim() } catch { _ => "" }
+}
+
+/// `set` entries for the environment that aren't there yet, `NAME=value`.
+priv fn unless_set(mut env: Vec<str>, name: str, value: str) needs { std.sys.Env } {
+    if (std.sys.Env.var(name) ?? "").is_empty() && !value.is_empty() { env.push("$name=$value") }
+}
+
+pub fn environment(o: Map<str, str>, start: str, folder: str, version: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    if start.is_empty() { return env }
+    let old = std.sys.Env.var("PYTHONPATH") ?? ""
+    env.push(if old.is_empty() { "PYTHONPATH=$start" } else { "PYTHONPATH=$start:$old" })
+    if o.lookup("name") is .Some(n) { env.push("OTEL_SERVICE_NAME=$n") } else { unless_set(mut env, "OTEL_SERVICE_NAME", folder) }
+    let v = o.lookup("version") ?? version
+    if !v.is_empty() {
+        let more = std.sys.Env.var("OTEL_RESOURCE_ATTRIBUTES") ?? ""
+        if !more.contains("service.version=") { env.push("OTEL_RESOURCE_ATTRIBUTES=${if more.is_empty() { "" } else { "$more," }}service.version=$v") }
+    }
+    if o.lookup("to") is .Some(to) { env.push("OTEL_EXPORTER_OTLP_ENDPOINT=$to") } else { unless_set(mut env, "OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318") }
+    unless_set(mut env, "OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+    unless_set(mut env, "OTEL_TRACES_EXPORTER", "otlp")
+    unless_set(mut env, "OTEL_METRICS_EXPORTER", "none")
+    unless_set(mut env, "OTEL_LOGS_EXPORTER", "none")
+    unless_set(mut env, "OTEL_BSP_SCHEDULE_DELAY", "1000")
+    env
+}
+
+/// `env`, then the command, as `traceblood_exec` reads them.
+pub fn packed(env: Vec<str>, cmd: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for e in env {
+        out.push_str(e)
+        out.push_byte(0u8)
+    }
+    out.push_byte(0u8)
+    for c in cmd {
+        out.push_str(c)
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Becomes `cmd`. Returns only if that fails, with the reason's number.
+pub fn run_app(o: Map<str, str>, cmd: Vec<str>) -> i32 needs { std.sys.Process, std.sys.Env, ExecSys } {
+    let start = shell(PYTHON_SH, [cmd[0].clone()])
+    let folder = shell("basename \"$$PWD\"", [])
+    let version = shell("git describe --always --dirty --abbrev=7 2>/dev/null", [])
+    let env = environment(o, start, folder, version)
+    ExecSys.exec(packed(env, cmd).view_of())
+}

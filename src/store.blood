@@ -1,0 +1,245 @@
+/// Keeps traces on disk, and sums them up as they complete.
+///
+/// Keys: `s/TRACE/SPAN` a span, `p/TRACE` a trace not summed up yet, `t/START TRACE` a sum in time
+/// order, `n/TRACE` where to find a trace's sum, `i/START` an incident.
+namespace traceblood
+
+priv const SEC: u64 = 1000000000
+/// A trace is summed up once nothing has arrived for it this long, or after `STUCK` in any case.
+priv const QUIET: u64 = 2 * SEC
+priv const STUCK: u64 = 60 * SEC
+/// Sums held in memory for comparing now with before.
+priv const RECENT: u64 = 20 * 60 * SEC
+priv const MAX_SUMS: u64 = 20000
+priv const MAX_LIVE: u64 = 20000
+/// Spans of one trace that are looked at together. The rest are stored but not summed up.
+priv const MAX_TRACE: u64 = 2000
+
+/// What `now` and `before` mean when looking for causes, in seconds.
+@derive(Copy) pub struct Window { now: u64 = 30, before: u64 = 900 }
+
+@derive(std.Json, Eq) pub struct Incident {
+    id: u64 = 0
+    /// Unix nanoseconds; `until` is 0 while it lasts.
+    since: u64 = 0
+    until: u64 = 0
+    finding: Finding = Finding {}
+}
+
+priv struct Live { spans: Vec<Span>, first: u64, last: u64 }
+
+pub linear struct Store {
+    db: kv.KvDb
+    window: Window
+    live: Map<str, Live>
+    /// By start time.
+    sums: Vec<Sum>
+    book: Map<str, str>
+    incident: Option<Incident>
+    /// When the open incident was last seen going on.
+    last_bad: u64
+    /// Newest first.
+    past: Vec<Incident>
+    stored: u64
+    repeated: u64
+}
+
+@derive(std.Json) pub struct Taken { new: u64, repeated: u64 }
+
+priv fn key(kind: str, rest: str) -> Vec<u8> { std.bytes.of_str("$kind/$rest") }
+
+/// Digits enough for any time, so keys sort by it.
+priv fn padded(n: u64) -> str {
+    let d = "$n"
+    "${"00000000000000000000"[d.len()..20]}$d"
+}
+
+priv fn read_json<T: std.Json>(bytes: [u8]) -> Option<T> {
+    try { .Some(std.json.decode<T>(std.bytes.to_str(bytes)?)?) } catch { _ => .None }
+}
+
+/// Opens the store in `dir`, creating it if needed, and picks up where the last run stopped.
+pub fn Store.open(dir: str, window: Window, now: u64) -> Store needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(dir)?
+    errdefer kv.KvDb.close_quiet(move db)
+    let sums: Vec<Sum> = []
+    let from = key("t", padded(now.saturating_sub(RECENT)))
+    let _ = db.scan_each(.Some(from.view_of()), .Some(b"t0"), { _k, v => if read_json<Sum>(v) is .Some(x) { sums.push(x) } })?
+    let past: Vec<Incident> = []
+    let _ = db.scan_prefix_each(b"i/", { _k, v => if read_json<Incident>(v) is .Some(x) { past.push(x) } })?
+    past.reverse()
+    past.truncate(50)
+    let incident: Option<Incident> = .None
+    if !past.is_empty() && past[0].until == 0 { incident = .Some(past.remove(0) ?? Incident {}) }
+    // Traces that were still arriving.
+    let waiting: Vec<str> = []
+    let _ = db.scan_prefix_each(b"p/", { k, _v => waiting.push(std.bytes.to_str(k[2..k.len()]) ?? "") })?
+    let live = Map.new<str, Live>()
+    for t in waiting { live.insert(t.clone(), Live { spans: load_trace(db, t)?, first: now, last: now }) }
+    Store { db: move db, window, live: move live, sums: move sums, book: Map.new<str, str>(), incident: move incident, last_bad: now, past: move past, stored: 0, repeated: 0 }
+}
+
+/// Everything acknowledged is on disk already, so there is nothing to report here.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, .. } = move s
+    kv.KvDb.close_quiet(move db)
+}
+
+/// Stores `spans`. When this returns they are on disk and survive a crash or power loss. A span that is
+/// already there is counted and left alone, so sending twice does no harm.
+pub fn Store.take(mut s: Store, move spans: Vec<Span>, now: u64) -> Taken needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    let fresh: Vec<Span> = []
+    let inside = Set.new<str>()
+    let repeated: u64 = 0
+    for span in move spans {
+        let name = "${span.trace}/${span.id}"
+        if inside.contains(name) || s.db.contains(key("s", name).view_of())? {
+            repeated += 1
+            continue
+        }
+        batch.put(key("s", name).view_of(), std.bytes.of_str(std.json.encode(span)).view_of())
+        // Marked until summed up, so a crash in between is noticed. A late span of a finished trace
+        // doesn't need it.
+        if !s.live.contains(span.trace) && !s.db.contains(key("n", span.trace).view_of())? { batch.put(key("p", span.trace).view_of(), b"") }
+        let _ = inside.insert(move name)
+        fresh.push(span)
+    }
+    if !fresh.is_empty() { s.db.write_batch(batch)? }
+    let n = fresh.len()
+    for span in move fresh {
+        if s.live.index_of_opt(span.trace) is .Some(i) {
+            s.live.with_value_mut(i, { mut l =>
+                l.last = now
+                if l.spans.len() < MAX_TRACE { l.spans.push(span.clone()) }
+            })
+        } else if s.live.len() < MAX_LIVE && !s.db.contains(key("n", span.trace).view_of())? {
+            s.live.insert(span.trace.clone(), Live { spans: [span.clone()], first: now, last: now })
+        }
+    }
+    s.stored += n
+    s.repeated += repeated
+    Taken { new: n, repeated }
+}
+
+/// Every stored span of `trace`, by start.
+pub fn Store.trace(s: Store, trace: str) -> Vec<Span> needs { std.sys.Fs } fails { kv.Error } { load_trace(s.db, trace)? }
+
+priv fn load_trace(db: kv.KvDb, trace: str) -> Vec<Span> needs { std.sys.Fs } fails { kv.Error } {
+    let out: Vec<Span> = []
+    let _ = db.scan_prefix_each(key("s", "$trace/").view_of(), { _k, v => if read_json<Span>(v) is .Some(x) { out.push(x) } })?
+    out.sort_by({ a, b => a.start.cmp(b.start) })
+    out
+}
+
+/// Sums up the traces that are complete.
+priv fn Store.settle(mut s: Store, now: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let ready: Vec<str> = []
+    s.live.for_each({ t, l => if now >= l.last + QUIET || now >= l.first + STUCK { ready.push(t.clone()) } })
+    if ready.is_empty() { return }
+    let batch = kv.WriteBatch.new()
+    let done: Vec<Sum> = []
+    for t in ready {
+        let .Some(l) = s.live.shift_remove(t) else { continue }
+        if sum_up(l.spans, mut s.book) is .Some(sum) {
+            let at = "${padded(sum.start)}$t"
+            batch.put(key("t", at).view_of(), std.bytes.of_str(std.json.encode(sum)).view_of())
+            batch.put(key("n", t).view_of(), std.bytes.of_str(at).view_of())
+            done.push(sum)
+        } else if now < l.first + STUCK {
+            // Its first span may still be on the way.
+            s.live.insert(t.clone(), l)
+            continue
+        }
+        batch.delete(key("p", t).view_of())
+    }
+    if !batch.is_empty() { s.db.write_batch(batch)? }
+    if done.is_empty() { return }
+    s.sums.append_move(move done)
+    s.sums.sort_by({ a, b => a.start.cmp(b.start) })
+    let from = now.saturating_sub(RECENT)
+    let extra = s.sums.len().saturating_sub(MAX_SUMS)
+    let cut = s.sums.find_index({ x => x.start >= from }) ?? s.sums.len()
+    cut = std.num.max<u64>(cut, extra)
+    if cut > 0 { s.sums = s.sums.slice(cut, s.sums.len()) }
+}
+
+/// Requests from `from` up to, not including, `to`.
+pub fn between(sums: Vec<Sum>, from: u64, to: u64) -> Vec<Sum> {
+    let a = sums.find_index({ x => x.start >= from }) ?? sums.len()
+    let b = sums.find_index({ x => x.start >= to }) ?? sums.len()
+    sums.slice(a, std.num.max<u64>(a, b))
+}
+
+/// Where "now" starts. The last seconds are left out: their requests may not be complete.
+priv fn Store.now_from(s: Store, now: u64) -> u64 { now.saturating_sub((s.window.now + 3) * SEC) }
+
+/// What normal is compared against. During an incident that is the time before it, or the incident would
+/// slowly become normal.
+pub fn Store.before(s: Store, now: u64) -> Vec<Sum> {
+    let end = s.now_from(now)
+    if s.incident is .Some(i) { end = std.num.min<u64>(end, i.since) }
+    let from = end.saturating_sub(s.window.before * SEC)
+    let out = between(s.sums, from, end)
+    // Earlier trouble is not normal either.
+    if s.past.any({ p => p.until > from }) { out.retain { x => !s.past.any({ p => x.start >= p.since && x.start < p.until }) } }
+    out
+}
+
+pub fn Store.current(s: Store, now: u64) -> Vec<Sum> { between(s.sums, s.now_from(now), now) }
+
+priv fn Store.save_incident(mut s: Store, i: Incident) needs { std.sys.Fs } fails { kv.Error } {
+    s.db.put(key("i", padded(i.id)).view_of(), std.bytes.of_str(std.json.encode(i)).view_of())?
+}
+
+/// Runs every second: completes traces, then opens, updates or closes the incident.
+pub fn Store.tick(mut s: Store, now: u64) needs { std.sys.Fs } fails { kv.Error } {
+    s.settle(now)?
+    let found = investigate(s.before(now), s.current(now))
+    let open = std.mem.take(mut s.incident)
+    if found is .Some(f) {
+        s.last_bad = now
+        let i = Incident { id: f.since, since: f.since, finding: f }
+        if open is .Some(o) {
+            // It began when it first began, whatever is in view now.
+            i.id = o.id
+            i.since = o.since
+            i.finding.since = o.since
+            // Don't trade an answer for a shrug while it fades.
+            if i.finding.cause.is_empty() && !o.finding.cause.is_empty() { i.finding = o.finding.clone() }
+        }
+        let changed = if open is .Some(o) { o.finding.cause != i.finding.cause || o.finding.title != i.finding.title } else { true }
+        if changed { s.save_incident(i)? }
+        s.incident = .Some(i)
+        return
+    }
+    let .Some(o) = open else { return }
+    if now < s.last_bad + 10 * SEC {
+        s.incident = .Some(o)
+        return
+    }
+    let closed = Incident { until: now, ..o }
+    s.save_incident(closed)?
+    s.past.insert(0, closed) ?? ()
+    s.past.truncate(50)
+}
+
+/// Deletes what is older than `keep` seconds, a little at a time. Returns how many traces went.
+pub fn Store.forget(mut s: Store, keep: u64, now: u64) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    let end = key("t", padded(now.saturating_sub(keep * SEC)))
+    let old: Vec<Vec<u8>> = []
+    let _ = s.db.scan_each_while(.Some(b"t/"), .Some(end.view_of()), { k, _v =>
+        old.push(k.to_vec())
+        old.len() < 200
+    })?
+    if old.is_empty() { return 0 }
+    let batch = kv.WriteBatch.new()
+    for k in old {
+        let t = std.bytes.to_str(k[22..k.len()]) ?? ""
+        let _ = s.db.scan_prefix_each(key("s", "$t/").view_of(), { sk, _v => batch.delete(sk) })?
+        batch.delete(key("n", t).view_of())
+        batch.delete(k.view_of())
+    }
+    s.db.write_batch(batch)?
+    old.len()
+}

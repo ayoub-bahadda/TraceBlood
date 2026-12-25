@@ -1,0 +1,95 @@
+namespace traceblood
+
+priv const S: u64 = 1000000000
+
+priv fn wide() -> Window { Window { now: 30, before: 900 } }
+
+test "a trace is stored once, summed up when quiet, and still there after a restart" {
+    provide { std.sys.MemFs } {
+        let now = T0 + 5 * S
+        {
+            let s = Store.open("/data", wide(), now)?
+            defer Store.close(move s)
+            let first = s.take(request(1, 0, Shop {}), now)?
+            assert first.new == 8 && first.repeated == 0
+            let again = s.take(request(1, 0, Shop {}), now)?
+            assert again.new == 0 && again.repeated == 8
+            s.tick(now)?
+            assert s.sums.is_empty()
+            s.tick(now + 3 * S)?
+            assert s.sums.len() == 1 && s.live.is_empty()
+            // Sent once more after it was summed up: still one request.
+            let _ = s.take(request(1, 0, Shop {}), now + 4 * S)?
+            s.tick(now + 9 * S)?
+            assert s.sums.len() == 1
+        }
+        let t = Store.open("/data", wide(), now + 10 * S)?
+        defer Store.close(move t)
+        assert t.sums.len() == 1 && t.trace("1001")?.len() == 8 && t.trace("1001")?[0].service == "web" && t.trace("nope")?.is_empty()
+    }
+}
+
+test "a trace cut in half by a restart is finished afterwards" {
+    provide { std.sys.MemFs } {
+        let now = T0 + 5 * S
+        let all = request(1, 0, Shop {})
+        {
+            let s = Store.open("/data", wide(), now)?
+            defer Store.close(move s)
+            let _ = s.take(all.slice(2, 8), now)?
+        }
+        let t = Store.open("/data", wide(), now + S)?
+        defer Store.close(move t)
+        let _ = t.take(all.slice(0, 2), now + S)?
+        t.tick(now + 4 * S)?
+        assert t.sums.len() == 1 && t.sums[0].spans == 8
+    }
+}
+
+/// Feeds requests one second at a time, as they would arrive.
+priv fn live_through(mut s: Store, from: u64, seconds: u64, shop: Shop) needs { std.sys.Fs } fails { kv.Error } {
+    for sec in from..from + seconds {
+        for i in 0..3u64 { let _ = s.take(request(sec * 10 + i, sec * 1000 + i * 300, shop), T0 + (sec + 1) * S)? }
+        s.tick(T0 + (sec + 1) * S)?
+    }
+}
+
+test "an incident opens, keeps its start and its cause, closes by itself, and survives a restart" {
+    provide { std.sys.MemFs } {
+        let id: u64 = 0
+        {
+            let s = Store.open("/data", Window { now: 10, before: 60 }, T0)?
+            defer Store.close(move s)
+            live_through(mut s, 0, 60, Shop {})?
+            assert s.incident.is_none() && s.past.is_empty()
+            live_through(mut s, 60, 40, Shop { db: 1900 })?
+            let .Some(i) = s.incident.clone() else { return assert false }
+            assert i.finding.cause == "postgresql" && i.since >= T0 + 60 * S && i.since < T0 + 61 * S && i.until == 0
+            id = i.id
+        }
+        let t = Store.open("/data", Window { now: 10, before: 60 }, T0 + 100 * S)?
+        defer Store.close(move t)
+        assert t.incident.is_some()
+        // Three minutes of trouble must not become the new normal.
+        live_through(mut t, 100, 150, Shop { db: 1900 })?
+        assert t.incident.is_some()
+        live_through(mut t, 250, 40, Shop {})?
+        // The minutes that were bad are not what the next ones are compared with.
+        assert !t.before(T0 + 290 * S).any({ x => x.dur > S })
+        assert t.incident.is_none() && t.past.len() == 1 && t.past[0].id == id && t.past[0].until > id
+    }
+}
+
+test "old traces are forgotten completely, new ones stay" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/data", wide(), T0)?
+        defer Store.close(move s)
+        live_through(mut s, 0, 10, Shop {})?
+        s.tick(T0 + 20 * S)?
+        assert s.forget(3600, T0 + 60 * S)? == 0
+        assert s.forget(60, T0 + 65 * S)? == 15
+        let left: u64 = 0
+        let _ = s.db.scan_prefix_each(b"", { _k, _v => left += 1 })?
+        assert left == 15 * (8 + 2)
+    }
+}

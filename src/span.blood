@@ -1,0 +1,159 @@
+/// One step of a request, as TraceBlood keeps it, and how it is read from OpenTelemetry.
+namespace traceblood
+
+@derive(std.Json, Eq) pub struct Attr { k: str = "", v: str = "" }
+
+@derive(std.Json, Eq) pub struct Span {
+    /// Lowercase hex, as in `traceparent`.
+    trace: str = ""
+    id: str = ""
+    /// `""` for the first span of a trace.
+    parent: str = ""
+    service: str = ""
+    version: str = ""
+    name: str = ""
+    /// `server`, `client`, `producer`, `consumer` or `internal`.
+    kind: str = "internal"
+    /// Unix time in nanoseconds.
+    start: u64 = 0
+    dur: u64 = 0
+    failed: bool = false
+    /// The exception, or the status that made it fail.
+    error: str = ""
+    /// HTTP status, 0 if there is none.
+    code: u64 = 0
+    /// What a client span talks to: `postgresql`, `openai`, `127.0.0.1:9102`.
+    peer: str = ""
+    /// `db`, `ai`, `queue` or `http`.
+    peer_kind: str = ""
+    attrs: Vec<Attr> = []
+}
+
+priv const MAX_ATTRS: u64 = 64
+priv const MAX_VALUE: u64 = 2000
+
+/// `s` cut to at most `n` bytes on a character boundary.
+pub fn clip(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    "${s[0..s.floor_char_boundary(n)]}…"
+}
+
+priv fn text(v: otel.AttrValue) -> str {
+    match v {
+        .Str(s) => clip(s, MAX_VALUE)
+        .Int(i) => "$i"
+        .Float(f) => "$f"
+        .Bool(b) => "$b"
+        .StrArray(list) => clip(std.text.join(list, ", "), MAX_VALUE)
+        .IntArray(list) => clip(std.text.join(list.map { i => "$i" }, ", "), MAX_VALUE)
+        .FloatArray(list) => clip(std.text.join(list.map { f => "$f" }, ", "), MAX_VALUE)
+        .BoolArray(list) => clip(std.text.join(list.map { b => "$b" }, ", "), MAX_VALUE)
+        .Bytes(b) => "${b.len()} bytes"
+    }
+}
+
+/// The first of `keys` that `attrs` has, or `""`. Conventions rename attributes, so callers list the
+/// current name first and older ones after it.
+priv fn pick(attrs: Vec<otel.Attribute>, keys: [str]) -> str {
+    for k in keys { for a in attrs { if a.key == k { return text(a.value) } } }
+    ""
+}
+
+/// What people wrote to a model and what it answered. Never stored.
+priv const CONTENT: [str; 9] = [
+    "gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions", "gen_ai.prompt", "gen_ai.completion",
+    "gen_ai.tool.call.arguments", "gen_ai.tool.call.result", "gen_ai.request.messages", "gen_ai.response.content",
+]
+priv const SECRET: [str; 7] = ["authorization", "cookie", "password", "passwd", "secret", "api_key", "api-key"]
+
+/// `value` as it may be stored under `key`; `.None` to leave the attribute out.
+pub fn redact(key: str, value: str) -> Option<str> {
+    for c in CONTENT { if key.starts_with(c) { return .None } }
+    if key == "url.query" { return .None }
+    for s in SECRET { if key.contains(s) { return .Some("[removed]") } }
+    if key == "url.full" || key == "http.url" || key == "http.target" {
+        // Query strings carry tokens and personal data.
+        return .Some(value[0..value.find("?") ?? value.len()].clone())
+    }
+    .Some(value.clone())
+}
+
+priv fn kind_name(k: otel.SpanKind) -> str {
+    match k {
+        .Server => "server"
+        .Client => "client"
+        .Producer => "producer"
+        .Consumer => "consumer"
+        _ => "internal"
+    }
+}
+
+/// Host and port of `url`, without user or path.
+pub fn host_of(url: str) -> str {
+    let from = try { url.find("://")? + 3 } catch { std.NotFound { .. } => 0u64 }
+    let end = url.find_from("/", from) ?? url.len()
+    let user = try { url[from..end].find("@")? + 1 } catch { std.NotFound { .. } => 0u64 }
+    url[from + user..end].clone()
+}
+
+/// What a client span talks to, and what kind of thing that is.
+priv fn peer_of(attrs: Vec<otel.Attribute>) -> (str, str) {
+    let ai = pick(attrs, ["gen_ai.provider.name", "gen_ai.system"])
+    if !ai.is_empty() { return (ai, "ai") }
+    let db = pick(attrs, ["db.system.name", "db.system"])
+    if !db.is_empty() { return (db, "db") }
+    let queue = pick(attrs, ["messaging.system"])
+    if !queue.is_empty() { return (queue, "queue") }
+    let url = pick(attrs, ["url.full", "http.url"])
+    if !url.is_empty() { return (host_of(url), "http") }
+    let host = pick(attrs, ["server.address", "net.peer.name", "http.host"])
+    if host.is_empty() { return ("", "") }
+    let port = pick(attrs, ["server.port", "net.peer.port"])
+    (if port.is_empty() || host.contains(":") { host } else { "$host:$port" }, "http")
+}
+
+/// The reason a span failed, in a few words.
+priv fn reason(s: otel.SpanData, code: u64) -> str {
+    for e in s.events {
+        if e.name != "exception" { continue }
+        let kind = pick(e.attributes, ["exception.type"])
+        let say = pick(e.attributes, ["exception.message"])
+        return clip(if say.is_empty() { kind } else if kind.is_empty() { say } else { "$kind: $say" }, 300)
+    }
+    if !s.status.message.is_empty() { return clip(s.status.message, 300) }
+    if code >= 400 { return "HTTP $code" }
+    let kind = pick(s.attributes, ["error.type"])
+    if kind.is_empty() { "failed" } else { kind }
+}
+
+/// The spans of one OTLP request. Spans without valid ids are left out.
+pub fn read_request(req: otel.ExportTraceRequest) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for rs in req.resource_spans {
+        let service = pick(rs.resource.attributes, ["service.name"])
+        if service.is_empty() { service = "unknown" }
+        let version = pick(rs.resource.attributes, ["service.version"])
+        for ss in rs.scope_spans {
+            for s in ss.spans {
+                if !s.context.trace_id.is_valid() || !s.context.span_id.is_valid() { continue }
+                let code = std.num.parse_u64(pick(s.attributes, ["http.response.status_code", "http.status_code"])) ?? 0
+                let failed = s.status.code == .Error
+                let kind = kind_name(s.kind)
+                let (peer, peer_kind) = if kind == "client" || kind == "producer" { peer_of(s.attributes) } else { ("", "") }
+                let attrs: Vec<Attr> = []
+                for a in s.attributes {
+                    if attrs.len() == MAX_ATTRS { break }
+                    if redact(a.key, text(a.value)) is .Some(v) { attrs.push(Attr { k: a.key.clone(), v }) }
+                }
+                out.push(Span {
+                    trace: s.context.trace_id.to_hex(), id: s.context.span_id.to_hex()
+                    parent: if s.parent_span_id.is_valid() { s.parent_span_id.to_hex() } else { "" }
+                    service: service.clone(), version: version.clone(), name: clip(s.name, 200), kind
+                    start: s.start_time_unix_nano, dur: s.end_time_unix_nano.saturating_sub(s.start_time_unix_nano)
+                    failed, error: if failed { reason(s, code) } else { "" }, code, peer, peer_kind, attrs
+                })
+            }
+        }
+    }
+    out
+}

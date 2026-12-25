@@ -1,0 +1,410 @@
+/// Finds what broke. Compares how requests go now with how they went before, and follows the
+/// difference to the place where it began. No model and no randomness: the same requests always give
+/// the same answer.
+namespace traceblood
+
+/// Fewer requests than this say nothing.
+priv const MIN_NOW: u64 = 8
+priv const MIN_BEFORE: u64 = 20
+priv const MS: u64 = 1000000
+/// A slowdown below this is not worth waking anyone, whatever the ratio.
+priv const MIN_SLOWER: u64 = 50000000
+
+@derive(std.Json, Eq) pub struct Finding {
+    /// The request that suffers: the service asked, and what for.
+    service: str = ""
+    name: str = ""
+    /// `slow` or `errors`.
+    symptom: str = ""
+    /// The place it began, or `""` when the evidence doesn't point to one.
+    cause: str = ""
+    cause_kind: str = ""
+    /// `high`, `medium` or `none`.
+    sure: str = "none"
+    /// How it looks on the map: `clot`, `burst`, `bounce` or `""`.
+    ill: str = ""
+    title: str = ""
+    why: Vec<str> = []
+    out: Vec<str> = []
+    /// Everything between the request and the cause.
+    path: Vec<str> = []
+    /// Requests that show it.
+    traces: Vec<str> = []
+    /// Unix nanoseconds of the first request that went wrong.
+    since: u64 = 0
+}
+
+/// One node's numbers over a set of requests.
+@derive(std.Json, Eq) pub struct Health {
+    node: str = ""
+    kind: str = "service"
+    calls: u64 = 0
+    /// Failed calls per thousand.
+    failed: u64 = 0
+    /// Nanoseconds.
+    p95: u64 = 0
+    version: str = ""
+}
+
+/// The value 95% of `xs` stay under; sorts `xs`.
+pub fn p95(mut xs: Vec<u64>) -> u64 {
+    if xs.is_empty() { return 0 }
+    xs.sort()
+    xs[(xs.len() * 95 + 99) / 100 - 1]
+}
+
+pub fn ms(ns: u64) -> str {
+    if ns >= 10000 * MS { return "${ns / (1000 * MS)} s" }
+    if ns >= 1000 * MS { return "${ns / (1000 * MS)}.${ns / (100 * MS) % 10} s" }
+    if ns >= 10 * MS { return "${ns / MS} ms" }
+    "${ns / MS}.${ns / (MS / 10) % 10} ms"
+}
+
+/// Per thousand as a percentage.
+pub fn percent(mille: u64) -> str {
+    if mille >= 100 || mille % 10 == 0 { "${(mille + 5) / 10}%" } else { "${mille / 10}.${mille % 10}%" }
+}
+
+priv fn mille(part: u64, all: u64) -> u64 { if all == 0 { 0 } else { (part * 1000 + all / 2) / all } }
+
+/// How every node did over `sums`.
+pub fn health(sums: Vec<Sum>) -> Vec<Health> {
+    let at = Map.new<str, u64>()
+    let out: Vec<Health> = []
+    let times: Vec<Vec<u64>> = []
+    let failed: Vec<u64> = []
+    for s in sums {
+        for p in s.parts {
+            let i = at.lookup(p.node) ?? out.len()
+            if i == out.len() {
+                at.insert(p.node.clone(), i)
+                out.push(Health { node: p.node.clone(), kind: p.kind.clone() })
+                times.push([])
+                failed.push(0)
+            }
+            // Seen from both sides, it is a service.
+            if p.kind == "service" { out[i].kind = "service" }
+            out[i].calls += p.calls
+            failed[i] += p.failed
+            if p.calls > 0 { times[i].push(p.dur / p.calls) }
+        }
+        for v in s.versions { if at.lookup(v.service) is .Some(i) { out[i].version = v.version.clone() } }
+    }
+    for i in 0..out.len() {
+        out[i].failed = mille(failed[i], out[i].calls)
+        out[i].p95 = p95(mut times[i])
+    }
+    out
+}
+
+priv fn asked(s: Sum) -> str { "${s.service}\n${s.name}" }
+
+/// What `node` did in an average request of `sums`: own time, calls and failures (both per thousand
+/// requests).
+@derive(Copy) priv struct Share { own: u64 = 0, calls: u64 = 0, failed: u64 = 0, each: u64 = 0 }
+
+priv fn share_of(sums: Vec<Sum>, node: str) -> Share {
+    let out = Share {}
+    let dur: u64 = 0
+    let calls: u64 = 0
+    for s in sums {
+        for p in s.parts {
+            if p.node != node { continue }
+            out.own += p.own
+            calls += p.calls
+            out.failed += p.failed
+            dur += p.dur
+        }
+    }
+    let n = std.num.max<u64>(sums.len(), 1)
+    out.own /= n
+    out.calls = mille(calls, n)
+    out.failed = mille(out.failed, n)
+    out.each = if calls == 0 { 0 } else { dur / calls }
+    out
+}
+
+priv fn reaches(edges: Vec<Edge>, from: str, to: str) -> bool {
+    let todo: Vec<str> = [from.clone()]
+    let done = Set.new<str>()
+    while !todo.is_empty() {
+        let at = todo.pop() ?? ""
+        if at == to { return true }
+        if !done.insert(at.clone()) { continue }
+        for e in edges { if e.from == at { todo.push(e.to.clone()) } }
+    }
+    false
+}
+
+priv fn all_edges(sums: Vec<Sum>) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let seen = Set.new<str>()
+    for s in sums { for e in s.edges { if seen.insert("${e.from}\n${e.to}") { out.push(e.clone()) } } }
+    out
+}
+
+/// A version of `service` that first appears in `now`, or shortly before it, after another one ran.
+priv struct Deploy { version: str, old: str, at: u64 }
+
+priv fn note_versions(sums: Vec<Sum>, service: str, mut first: Vec<(str, u64)>) {
+    for s in sums {
+        for v in s.versions {
+            if v.service != service { continue }
+            if first.find_index({ f => f.0 == v.version }) is .Some(i) {
+                if s.start < first[i].1 { first[i].1 = s.start }
+            } else {
+                first.push((v.version.clone(), s.start))
+            }
+        }
+    }
+}
+
+priv fn deploy_of(before: Vec<Sum>, now: Vec<Sum>, service: str) -> Option<Deploy> {
+    let first: Vec<(str, u64)> = []
+    note_versions(before, service, mut first)
+    note_versions(now, service, mut first)
+    if first.len() < 2 { return .None }
+    first.sort_by({ a, b => a.1.cmp(b.1) })
+    let n = first.len()
+    .Some(Deploy { version: first[n - 1].0.clone(), old: first[n - 2].0.clone(), at: first[n - 1].1 })
+}
+
+/// More, or the same and first by name, so equal counts don't leave the answer to chance.
+priv fn ahead(a: (str, u64), b: (str, u64)) -> bool { a.1 > b.1 || (a.1 == b.1 && a.1 > 0 && a.0 < b.0) }
+
+/// The most common new error of `node`, with how many requests hit it.
+priv fn new_error(before: Vec<Sum>, now: Vec<Sum>, node: str) -> (str, bool) {
+    let old = Set.new<str>()
+    for s in before { for o in s.origins { if o.node == node { let _ = old.insert(o.error.clone()) } } }
+    let counts = Map.new<str, u64>()
+    for s in now { for o in s.origins { if o.node == node { let _ = counts.update_or_insert(o.error.clone(), { => 1u64 }, { mut n => n += 1 }) } } }
+    let best: (str, u64) = ("", 0)
+    for e in counts.entries() { if ahead(e, best) { best = (e.0.clone(), e.1) } }
+    let fresh = !best.0.is_empty() && !old.contains(best.0)
+    (best.0.clone(), fresh)
+}
+
+priv fn times(mille: u64) -> str { if mille % 1000 < 100 { "${mille / 1000}" } else { "${mille / 1000}.${mille / 100 % 10}" } }
+
+/// Compares `now` with `before` and names the worst thing that changed, or `.None` when requests go as
+/// they did.
+pub fn investigate(before: Vec<Sum>, now: Vec<Sum>) -> Option<Finding> {
+    // Different requests take different time, so each kind is only compared with itself.
+    let kinds = Set.new<str>()
+    for s in now { let _ = kinds.insert(asked(s)) }
+    let worst: Option<Finding> = .None
+    let weight: u64 = 0
+    for kind in kinds.items_view() {
+        let old_times: Vec<u64> = []
+        let new_times: Vec<u64> = []
+        let old_failed: u64 = 0
+        let new_failed: u64 = 0
+        for s in before { if asked(s) == kind { old_times.push(s.dur); if s.failed { old_failed += 1 } } }
+        for s in now { if asked(s) == kind { new_times.push(s.dur); if s.failed { new_failed += 1 } } }
+        if new_times.len() < MIN_NOW || old_times.len() < MIN_BEFORE { continue }
+        let was = p95(mut old_times)
+        let is_now = p95(mut new_times)
+        let bad_before = mille(old_failed, old_times.len())
+        let bad_now = mille(new_failed, new_times.len())
+        let failing = new_failed >= 3 && bad_now >= bad_before + 50
+        let slower = is_now >= was + MIN_SLOWER && is_now >= was * 3 / 2
+        if !failing && !slower { continue }
+        // Failing requests weigh more than slow ones.
+        let w = new_times.len() * (if failing { 1000000 + bad_now } else { std.num.min<u64>((is_now - was) / MS, 900000) })
+        if w <= weight { continue }
+        weight = w
+        let old = before.filter({ s => asked(s) == kind })
+        let new = now.filter({ s => asked(s) == kind })
+        // At first only some requests in view are slow. The others would blur the picture.
+        let hit = if failing { new.clone() } else { new.filter({ s => s.dur >= (was + is_now) / 2 }) }
+        if hit.len() < 3 { continue }
+        let f = if failing { find_failure(before, now, old, hit) } else { find_slow(before, now, old, hit) }
+        f.why.insert(0, if failing { "${percent(bad_now)} of requests fail, normally ${percent(bad_before)}." } else { "95% of requests took up to ${ms(is_now)}, normally ${ms(was)}." }) ?? ()
+        let edges = all_edges(new)
+        if f.cause.is_empty() {
+            f.path = [f.service.clone()]
+        } else {
+            let nodes: Vec<str> = [f.service.clone()]
+            for e in edges { if !nodes.contains(e.to) { nodes.push(e.to.clone()) } }
+            for n in nodes { if reaches(edges, f.service, n) && reaches(edges, n, f.cause) { f.path.push(n.clone()) } }
+        }
+        for s in new {
+            if if failing { s.failed } else { s.dur >= (was + is_now) / 2 } {
+                if f.since == 0 || s.start < f.since { f.since = s.start }
+                if f.traces.len() < 5 { f.traces.push(s.trace.clone()) }
+            }
+        }
+        if f.since == 0 { f.since = new[0].start }
+        say_traffic(before, now, mut f)
+        worst = .Some(move f)
+    }
+    worst
+}
+
+/// How much busier things are, which is often blamed and seldom guilty.
+priv fn say_traffic(before: Vec<Sum>, now: Vec<Sum>, mut f: Finding) {
+    let b = pace(before)
+    let n = pace(now)
+    if b == 0 { return }
+    if n >= b * 2 { f.why.push("traffic is ${times(n * 1000 / b)} times higher than before.") } else { f.out.push("more traffic: about the same as before.") }
+}
+
+/// Requests per 1000 s.
+priv fn pace(sums: Vec<Sum>) -> u64 {
+    if sums.len() < 2 { return 0 }
+    let first = sums[0].start
+    let last = sums[0].start
+    for s in sums {
+        first = std.num.min<u64>(first, s.start)
+        last = std.num.max<u64>(last, s.start)
+    }
+    sums.len() * 1000000 / std.num.max<u64>((last - first) / MS, 1000)
+}
+
+priv fn say_deploy(before: Vec<Sum>, now: Vec<Sum>, start: u64, mut f: Finding) {
+    if f.cause.is_empty() { return }
+    if deploy_of(before, now, f.cause) is .Some(d) {
+        f.title = "${f.cause} ${d.version} ${if f.symptom == "errors" { "is broken" } else { "is slow" }}. it replaced ${d.old} just before."
+        f.why.push("the first request to ${d.version} came ${if d.at <= start { "before" } else { "with" }} the first bad one.")
+    } else if f.cause_kind == "service" {
+        f.out.push("a deploy of ${f.cause}: its version didn't change.")
+    }
+}
+
+priv fn blank(new: Vec<Sum>, symptom: str) -> Finding {
+    Finding { service: new[0].service.clone(), name: new[0].name.clone(), symptom: symptom.clone() }
+}
+
+priv fn add_names(sums: Vec<Sum>, mut out: Vec<(str, str)>) {
+    for s in sums { for p in s.parts { if !out.any({ n => n.0 == p.node }) { out.push((p.node.clone(), p.kind.clone())) } } }
+}
+
+/// Every node in `old` and `new`, with its kind.
+priv fn names(old: Vec<Sum>, new: Vec<Sum>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    add_names(old, mut out)
+    add_names(new, mut out)
+    out
+}
+
+/// Failures: where most of the new ones began.
+priv fn find_failure(before: Vec<Sum>, now: Vec<Sum>, old: Vec<Sum>, new: Vec<Sum>) -> Finding {
+    let f = blank(new, "errors")
+    let failed: u64 = 0
+    let first: u64 = 0
+    let blame = Map.new<str, u64>()
+    let refused: u64 = 0
+    for s in new {
+        if !s.failed { continue }
+        failed += 1
+        if first == 0 || s.start < first { first = s.start }
+        let once = Set.new<str>()
+        for o in s.origins { if once.insert(o.node.clone()) { let _ = blame.update_or_insert(o.node.clone(), { => 1u64 }, { mut n => n += 1 }) } }
+    }
+    let best: (str, u64) = ("", 0)
+    for e in blame.entries() { if ahead(e, best) { best = (e.0.clone(), e.1) } }
+    let share = mille(best.1, failed)
+    if best.0.is_empty() || share < 400 {
+        f.title = "requests fail, but in too many places to name one cause."
+        f.why.push("no single place explains more than ${percent(share)} of the failures.")
+        return f
+    }
+    f.cause = best.0.clone()
+    for n in names(old, new) { if n.0 == f.cause { f.cause_kind = n.1.clone() } }
+    f.sure = if share >= 700 { "high" } else { "medium" }
+    for s in new { if s.origins.any({ o => o.node == f.cause && o.refused }) { refused += 1 } }
+    let (error, fresh) = new_error(old, new, f.cause)
+    if refused * 2 > best.1 {
+        f.ill = "bounce"
+        f.title = "${f.cause} is refusing calls: too many requests."
+    } else {
+        f.ill = "burst"
+        f.title = if f.cause_kind == "service" { "${f.cause} is failing." } else { "calls to ${f.cause} are failing." }
+    }
+    f.why.push("${percent(share)} of the failures begin in ${f.cause}.")
+    if !error.is_empty() { f.why.push(if fresh { "an error not seen before: $error" } else { "the error: $error" }) }
+    let was = share_of(old, f.cause)
+    let is_now = share_of(new, f.cause)
+    if was.calls > 0 && is_now.calls >= was.calls * 3 / 2 { f.why.push("it is called ${times(is_now.calls)} times per request, normally ${times(was.calls)}: retries add to the load.") }
+    say_deploy(before, now, first, mut f)
+    for n in names(old, new) {
+        if n.0 != f.cause && blame.lookup(n.0).is_none() && n.1 == "service" && f.out.len() < 3 { f.out.push("${n.0}: it only passes the failure on, or never sees it.") }
+    }
+    f
+}
+
+priv fn called_more(old: Vec<Sum>, new: Vec<Sum>, node: str) -> bool {
+    let was = share_of(old, node).calls
+    was > 0 && share_of(new, node).calls >= was * 9 / 5
+}
+
+/// Who calls `node` most.
+priv fn main_caller(sums: Vec<Sum>, node: str) -> str {
+    let calls = Map.new<str, u64>()
+    for s in sums { for e in s.edges { if e.to == node { let _ = calls.update_or_insert(e.from.clone(), { => e.calls }, { mut n => n += e.calls }) } } }
+    let best: (str, u64) = ("", 0)
+    for e in calls.entries() { if ahead(e, best) { best = (e.0.clone(), e.1) } }
+    best.0.clone()
+}
+
+/// Slowness: whose own time grew the most.
+priv fn find_slow(before: Vec<Sum>, now: Vec<Sum>, old: Vec<Sum>, new: Vec<Sum>) -> Finding {
+    let f = blank(new, "slow")
+    let grown: u64 = 0
+    let best: (str, u64) = ("", 0)
+    let all = names(old, new)
+    for n in all {
+        let more = share_of(new, n.0).own.saturating_sub(share_of(old, n.0).own)
+        grown += more
+        if more > best.1 {
+            best = (n.0.clone(), more)
+            f.cause_kind = n.1.clone()
+        }
+    }
+    let share = mille(best.1, grown)
+    if best.0.is_empty() || share < 400 {
+        f.cause_kind = ""
+        f.title = "requests are slow, but in too many places to name one cause."
+        f.why.push("no single place explains more than ${percent(share)} of the added time.")
+        return f
+    }
+    f.cause = best.0.clone()
+    f.sure = if share >= 700 { "high" } else { "medium" }
+    f.ill = "clot"
+    let was = share_of(old, f.cause)
+    let is_now = share_of(new, f.cause)
+    if called_more(old, new, f.cause) && is_now.each <= was.each * 3 / 2 + MS {
+        // Each call is about as fast as ever; somebody makes too many of them. Go up to where the extra
+        // calls begin: a caller that isn't itself called more often.
+        let many = f.cause.clone()
+        let hops: u64 = 0
+        while hops < 32 {
+            hops += 1
+            let from = main_caller(new, many)
+            if from.is_empty() || from == many { break }
+            f.cause = from.clone()
+            if !called_more(old, new, from) { break }
+            many = move from
+        }
+        if f.cause != best.0 {
+            f.cause_kind = "service"
+            let a = share_of(new, many)
+            let b = share_of(old, many)
+            f.title = "${f.cause} calls $many far too often."
+            f.why.push("$many is called ${times(a.calls)} times per request, normally ${times(b.calls)}.")
+            f.out.push("$many: each call takes ${ms(a.each)}, normally ${ms(b.each)}.")
+        }
+    }
+    if f.title.is_empty() {
+        f.title = if f.cause == f.service { "${f.cause} itself became slow." } else { "${f.cause} is answering slowly. ${f.service} is waiting for it." }
+        f.why.push("${percent(share)} of the added time is spent in ${f.cause}: ${ms(is_now.own)} per request, normally ${ms(was.own)}.")
+    }
+    let first: u64 = 0
+    for s in new { if first == 0 || s.start < first { first = s.start } }
+    say_deploy(before, now, first, mut f)
+    for n in all {
+        if n.0 == f.cause || f.out.len() >= 3 || n.0 == best.0 { continue }
+        f.out.push("${n.0}: its own work takes ${ms(share_of(new, n.0).own)}, normally ${ms(share_of(old, n.0).own)}.")
+    }
+    f
+}

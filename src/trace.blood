@@ -1,0 +1,163 @@
+/// One whole request, summed up: where its time went, who called whom, and where failures began.
+namespace traceblood
+
+/// What one service or dependency did in a request.
+@derive(std.Json, Eq) pub struct Part {
+    node: str = ""
+    /// `service`, `db`, `ai`, `queue` or `http`.
+    kind: str = "service"
+    /// Time spent here and not waiting for something further down.
+    own: u64 = 0
+    calls: u64 = 0
+    failed: u64 = 0
+    /// Time of all calls together, waiting included.
+    dur: u64 = 0
+}
+
+@derive(std.Json, Eq) pub struct Edge { from: str = "", to: str = "", calls: u64 = 0, failed: u64 = 0 }
+
+/// A failure at the place it began, not where it was passed on.
+@derive(std.Json, Eq) pub struct Origin { node: str = "", error: str = "", refused: bool = false }
+
+@derive(std.Json, Eq) pub struct Running { service: str = "", version: str = "" }
+
+@derive(std.Json, Eq) pub struct Sum {
+    trace: str = ""
+    /// The service that was asked, and what for.
+    service: str = ""
+    name: str = ""
+    start: u64 = 0
+    dur: u64 = 0
+    failed: bool = false
+    spans: u64 = 0
+    parts: Vec<Part> = []
+    edges: Vec<Edge> = []
+    origins: Vec<Origin> = []
+    versions: Vec<Running> = []
+}
+
+priv fn part_at(mut parts: Vec<Part>, node: str, kind: str) -> u64 {
+    if parts.find_index({ p => p.node == node }) is .Some(i) { return i }
+    parts.push(Part { node: node.clone(), kind: kind.clone() })
+    parts.len() - 1
+}
+
+priv fn add_edge(mut edges: Vec<Edge>, from: str, to: str, failed: bool) {
+    let i = edges.find_index({ e => e.from == from && e.to == to }) ?? edges.len()
+    if i == edges.len() { edges.push(Edge { from: from.clone(), to: to.clone() }) }
+    edges[i].calls += 1
+    if failed { edges[i].failed += 1 }
+}
+
+/// How much of `s` its children cover. Children may overlap or outlive it.
+priv fn covered(s: Span, spans: Vec<Span>, kids: Vec<u64>) -> u64 {
+    let ranges: Vec<(u64, u64)> = []
+    let end = s.start + s.dur
+    for k in kids {
+        let from = std.num.max<u64>(spans[k].start, s.start)
+        let to = std.num.min<u64>(spans[k].start + spans[k].dur, end)
+        if to > from { ranges.push((from, to)) }
+    }
+    ranges.sort_by({ a, b => a.0.cmp(b.0) })
+    let sum: u64 = 0
+    let upto = s.start
+    for r in ranges {
+        if r.1 > upto {
+            sum += r.1 - std.num.max<u64>(r.0, upto)
+            upto = r.1
+        }
+    }
+    sum
+}
+
+priv fn calls_out(s: Span) -> bool { s.kind == "client" || s.kind == "producer" }
+
+/// A framework's own step for sending an answer. It fails whenever the answer is an error, wherever that
+/// came from, so it says nothing about where the failure began.
+priv fn echoes(s: Span) -> bool { s.kind == "internal" && s.error.starts_with("HTTP ") }
+
+/// Sums up `spans`, all of one trace. `.None` until its first span has arrived.
+///
+/// `book` remembers which service answers at which address. It is filled from calls whose other side
+/// was seen, so a service that stops answering is still named.
+pub fn sum_up(all: Vec<Span>, mut book: Map<str, str>) -> Option<Sum> {
+    // Spans arrive in any order; the answer must not depend on it.
+    let spans = all.clone()
+    spans.sort_by({ a, b => if a.start == b.start { a.id.cmp(b.id) } else { a.start.cmp(b.start) } })
+    let at = Map.new<str, u64>()
+    for i in 0..spans.len() { at.insert(spans[i].id.clone(), i) }
+    let kids: Vec<Vec<u64>> = []
+    for _ in 0..spans.len() { kids.push([]) }
+    let root = spans.len()
+    for i in 0..spans.len() {
+        let up = at.lookup(spans[i].parent)
+        if up is .Some(p) {
+            if p != i { kids[p].push(i) }
+        } else if spans[i].parent.is_empty() && (root == spans.len() || spans[i].start < spans[root].start) {
+            root = i
+        }
+    }
+    if root == spans.len() { return .None }
+
+    // Who is on the other side of each client span; "" when it isn't one.
+    let other: Vec<str> = []
+    for i in 0..spans.len() {
+        let who: str = ""
+        if calls_out(spans[i]) {
+            for k in kids[i] { if spans[k].kind == "server" || spans[k].kind == "consumer" { who = spans[k].service.clone() } }
+            if !who.is_empty() {
+                if !spans[i].peer.is_empty() && spans[i].peer_kind == "http" { book.insert(spans[i].peer.clone(), who.clone()) }
+            } else if book.lookup(spans[i].peer) is .Some(known) {
+                who = known
+            } else {
+                who = spans[i].peer.clone()
+            }
+        }
+        other.push(who)
+    }
+
+    let r = spans[root]
+    let out = Sum { trace: r.trace.clone(), service: r.service.clone(), name: r.name.clone(), start: r.start, dur: r.dur, failed: r.failed, spans: spans.len() }
+    for i in 0..spans.len() {
+        let s = spans[i]
+        let own = s.dur - covered(s, spans, kids[i])
+        if !s.version.is_empty() && !out.versions.any({ v => v.service == s.service && v.version == s.version }) {
+            out.versions.push(Running { service: s.service.clone(), version: s.version.clone() })
+        }
+        // A library's call may contain another one's, such as an AI client on top of an HTTP client.
+        // The outer one says more, so what is inside counts as its time.
+        let within = i
+        let up = at.lookup(s.parent)
+        let hops: u64 = 0
+        while up is .Some(p) {
+            if spans[p].service != s.service || spans[p].kind == "server" || hops == 64 { break }
+            if calls_out(spans[p]) && !other[p].is_empty() { within = p }
+            up = at.lookup(spans[p].parent)
+            hops += 1
+        }
+        let node = if within != i { other[within].clone() } else if !other[i].is_empty() { other[i].clone() } else { s.service.clone() }
+        let outside = node != s.service && (within != i || !other[i].is_empty())
+        let seen = kids[i].any({ k => spans[k].kind == "server" || spans[k].kind == "consumer" })
+        let kind = if !outside || seen || book.lookup(spans[within].peer).is_some() { "service" } else { spans[within].peer_kind.clone() }
+        let p = part_at(mut out.parts, node, kind)
+        out.parts[p].own += own
+        if within == i && outside {
+            add_edge(mut out.edges, s.service, node, s.failed)
+            // The other side counts its own calls when it reports them.
+            if !seen {
+                out.parts[p].calls += 1
+                out.parts[p].dur += s.dur
+                if s.failed { out.parts[p].failed += 1 }
+            }
+        } else if s.kind == "server" || s.kind == "consumer" || i == root {
+            out.parts[p].calls += 1
+            out.parts[p].dur += s.dur
+            if s.failed { out.parts[p].failed += 1 }
+        }
+        if s.failed && !echoes(s) && !kids[i].any({ k => spans[k].failed && !echoes(spans[k]) }) {
+            let refused = s.code == 429 || s.error.contains("429") || s.error.contains("RateLimit") || s.error.contains("Too Many Requests")
+            if out.origins.len() < 32 { out.origins.push(Origin { node: node.clone(), error: s.error.clone(), refused }) }
+        }
+    }
+    .Some(out)
+}

@@ -1,0 +1,195 @@
+namespace traceblood
+
+priv const T0: u64 = 1766620800000000000
+priv const MSEC: u64 = 1000000
+
+/// A shop: web calls checkout, which asks stock (and its database) and then payments.
+priv struct Shop { db: u64 = 12, own: u64 = 9, pay: u64 = 20, stock_calls: u64 = 1, pay_error: str = "", pay_version: str = "2.3.0" }
+
+priv fn span(trace: str, id: str, parent: str, service: str, name: str, kind: str, start: u64, dur: u64) -> Span {
+    Span { trace: trace.clone(), id: id.clone(), parent: parent.clone(), service: service.clone(), name: name.clone(), kind: kind.clone(), start: start * MSEC, dur: dur * MSEC }
+}
+
+priv fn request(n: u64, at_ms: u64, s: Shop) -> Vec<Span> {
+    let t = "${n + 1000}"
+    let at = T0 / MSEC + at_ms
+    let stock = (s.db + 2) * s.stock_calls
+    let all = stock + s.pay + s.own
+    let bad = !s.pay_error.is_empty()
+    let out: Vec<Span> = [
+        Span { failed: bad, error: if bad { "HTTP 500" } else { "" }, ..span(t, "a", "", "web", "GET /checkout", "server", at, all + 6) }
+        Span { failed: bad, error: if bad { "HTTP 500" } else { "" }, peer: "checkout:80", peer_kind: "http", ..span(t, "b", "a", "web", "POST", "client", at + 2, all + 2) }
+        Span { failed: bad, error: if bad { "HTTP 500" } else { "" }, ..span(t, "c", "b", "checkout", "POST /orders", "server", at + 3, all) }
+        Span { failed: bad, error: if bad { "HTTP 500" } else { "" }, peer: "pay:80", peer_kind: "http", ..span(t, "f", "c", "checkout", "POST", "client", at + 5 + stock, s.pay) }
+        Span { failed: bad, error: s.pay_error.clone(), version: s.pay_version.clone(), ..span(t, "g", "f", "payments", "POST /charge", "server", at + 5 + stock, s.pay) }
+    ]
+    if bad {
+        // What FastAPI's instrumentation adds: each service that answers with an error has one of these.
+        for e in [("h", "g", "payments"), ("i", "c", "checkout"), ("j", "a", "web")] { out.push(Span { failed: true, error: "HTTP 500", ..span(t, e.0, e.1, e.2, "http send", "internal", at + 7 + all, 0) }) }
+    }
+    for i in 0..s.stock_calls {
+        let from = at + 4 + i * (s.db + 2)
+        out.push(Span { peer: "stock:80", peer_kind: "http", ..span(t, "d$i", "c", "checkout", "GET", "client", from, s.db + 2) })
+        out.push(span(t, "e$i", "d$i", "stock", "GET /stock", "server", from, s.db + 2))
+        out.push(Span { peer: "postgresql", peer_kind: "db", ..span(t, "q$i", "e$i", "stock", "SELECT", "client", from + 1, s.db) })
+    }
+    out
+}
+
+/// `n` requests, `gap` ms apart, starting `from` ms after T0.
+priv fn run(from: u64, n: u64, gap: u64, s: Shop) -> Vec<Sum> {
+    let book = Map.new<str, str>()
+    let out: Vec<Sum> = []
+    for i in 0..n { if sum_up(request(from + i, from + i * gap, s), mut book) is .Some(x) { out.push(x) } }
+    out
+}
+
+priv fn own(s: Sum, node: str) -> u64 { s.parts[s.parts.find_index({ p => p.node == node }) ?? 99].own / MSEC }
+
+priv fn normal() -> Vec<Sum> { run(0, 100, 600, Shop {}) }
+
+test "a request is split into who spent the time, and every millisecond is counted once" {
+    let s = run(0, 1, 0, Shop {})[0].clone()
+    assert s.service == "web" && s.name == "GET /checkout" && s.spans == 8 && !s.failed
+    assert own(s, "postgresql") == 12 && own(s, "stock") == 2 && own(s, "payments") == 20 && own(s, "checkout") == 11 && own(s, "web") == 4
+    let all: u64 = 0
+    for p in s.parts { all += p.own }
+    assert all == s.dur
+    let db = s.parts[s.parts.find_index({ p => p.node == "postgresql" }) ?? 99].clone()
+    assert db.kind == "db" && db.calls == 1 && s.edges.len() == 4
+}
+
+test "nothing is reported when nothing changed, or when only traffic grew" {
+    assert investigate(normal(), run(70000, 40, 600, Shop {})).is_none()
+    assert investigate(normal(), run(70000, 400, 60, Shop {})).is_none()
+    // Slower, but by too little to matter.
+    assert investigate(normal(), run(70000, 40, 600, Shop { db: 30 })).is_none()
+    // Too few requests to say anything.
+    assert investigate(normal(), run(70000, 5, 600, Shop { db: 1900 })).is_none()
+}
+
+test "a slow database is found behind three services that wait for it" {
+    let .Some(f) = investigate(normal(), run(70000, 40, 600, Shop { db: 1900 })) else { return assert false }
+    assert f.symptom == "slow" && f.cause == "postgresql" && f.cause_kind == "db" && f.sure == "high" && f.ill == "clot"
+    assert f.path == ["web", "checkout", "stock", "postgresql"]
+    assert f.title.starts_with("postgresql is answering slowly") && f.why[0].contains("1.9 s") && f.why[1].contains("100%")
+    assert f.since == T0 + 70000 * MSEC && f.traces.len() == 5
+    assert !f.path.contains("payments")
+}
+
+test "a service that is slow by itself is not confused with what it calls" {
+    let .Some(f) = investigate(normal(), run(70000, 40, 600, Shop { own: 700 })) else { return assert false }
+    assert f.cause == "checkout" && f.cause_kind == "service" && f.out.any({ o => o.starts_with("a deploy of checkout") })
+}
+
+test "a bad deploy: the failure is traced to where it began, and to the version" {
+    let .Some(f) = investigate(normal(), run(70000, 40, 600, Shop { pay_error: "KeyError: 'currency'", pay_version: "2.3.1" })) else { return assert false }
+    assert f.symptom == "errors" && f.cause == "payments" && f.sure == "high" && f.ill == "burst"
+    assert f.title == "payments 2.3.1 is broken. it replaced 2.3.0 just before."
+    assert f.why.any({ w => w.contains("not seen before: KeyError") }) && f.path == ["web", "checkout", "payments"]
+}
+
+test "the order in which spans arrive changes nothing" {
+    let book = Map.new<str, str>()
+    let spans = request(1, 0, Shop { pay_error: "KeyError: 'currency'" })
+    let first = sum_up(spans, mut book)
+    for i in 0..spans.len() {
+        let turned = spans.slice(i, spans.len())
+        turned.append_move(spans.slice(0, i))
+        if i % 2 == 1 { turned.reverse() }
+        assert sum_up(turned, mut book) == first
+    }
+    let .Some(s) = first else { return assert false }
+    assert s.origins == [Origin { node: "payments", error: "KeyError: 'currency'" }]
+}
+
+test "refused calls are told apart from broken ones" {
+    let .Some(f) = investigate(normal(), run(70000, 40, 600, Shop { pay_error: "HTTP 429" })) else { return assert false }
+    assert f.ill == "bounce" && f.cause == "payments" && f.title.contains("too many requests")
+}
+
+test "a loop is blamed on the caller, not on the fast thing it calls" {
+    let .Some(f) = investigate(normal(), run(70000, 40, 600, Shop { stock_calls: 12 })) else { return assert false }
+    // Stock and its database are both called more. Checkout is where that starts.
+    assert f.cause == "checkout" && f.title == "checkout calls stock far too often." && f.why.any({ w => w.contains("12 times per request, normally 1") })
+}
+
+test "failures without a common place are not pinned on anyone" {
+    let now = run(70000, 40, 600, Shop {})
+    for i in 0..now.len() {
+        now[i].failed = true
+        now[i].origins = [Origin { node: ["web", "checkout", "stock", "payments", "postgresql"][i % 5].clone(), error: "x" }]
+    }
+    let .Some(f) = investigate(normal(), now) else { return assert false }
+    assert f.cause.is_empty() && f.sure == "none" && f.path == ["web"]
+}
+
+test "the first slow requests are enough, among others that are still fine" {
+    let now = run(70000, 30, 600, Shop {})
+    now.append_move(run(88000, 5, 600, Shop { stock_calls: 15 }))
+    let .Some(f) = investigate(normal(), now) else { return assert false }
+    assert f.cause == "checkout" && f.sure == "high"
+    let db = run(70000, 30, 600, Shop {})
+    db.append_move(run(88000, 5, 600, Shop { db: 900 }))
+    let .Some(g) = investigate(normal(), db) else { return assert false }
+    assert g.cause == "postgresql" && g.sure == "high" && g.since >= T0 + 88000 * MSEC
+}
+
+test "the same requests give the same answer" {
+    let now = run(70000, 40, 600, Shop { db: 1900 })
+    assert investigate(normal(), now) == investigate(normal(), now)
+}
+
+test "a service that stopped answering keeps its name" {
+    let book = Map.new<str, str>()
+    let _ = sum_up(request(1, 0, Shop {}), mut book)
+    let spans = request(2, 0, Shop {}).filter({ s => s.service != "payments" })
+    for i in 0..spans.len() { if spans[i].id == "f" { spans[i].failed = true; spans[i].error = "ConnectError: refused" } }
+    let .Some(s) = sum_up(spans, mut book) else { return assert false }
+    assert s.origins[0].node == "payments" && s.parts.any({ p => p.node == "payments" && p.kind == "service" && p.failed == 1 })
+}
+
+test "the exception is named, not just the status it became" {
+    let book = Map.new<str, str>()
+    let spans: Vec<Span> = [
+        Span { failed: true, error: "KeyError: 'currency'", ..span("1", "a", "", "payments", "GET /charge", "server", 0, 9) }
+        Span { failed: true, error: "HTTP 500", ..span("1", "b", "a", "payments", "GET /charge http send", "internal", 8, 1) }
+    ]
+    let .Some(s) = sum_up(spans, mut book) else { return assert false }
+    assert s.origins.len() == 1 && s.origins[0].error == "KeyError: 'currency'"
+}
+
+test "a trace waits for its first span, and strange ones don't break it" {
+    let book = Map.new<str, str>()
+    assert sum_up(request(1, 0, Shop {}).filter({ s => s.id != "a" }), mut book).is_none()
+    assert sum_up([], mut book).is_none()
+    // A span that is its own parent, and two that are each other's.
+    let odd: Vec<Span> = [span("1", "a", "", "web", "x", "server", 0, 5), span("1", "b", "b", "web", "y", "client", 0, 5), span("1", "c", "d", "web", "z", "client", 0, 9), span("1", "d", "c", "web", "z", "client", 0, 9)]
+    assert sum_up(odd, mut book).is_some()
+}
+
+test "an HTTP call inside an AI call is part of it" {
+    let book = Map.new<str, str>()
+    let spans: Vec<Span> = [
+        span("1", "a", "", "bot", "POST /ask", "server", 0, 900)
+        Span { peer: "openai", peer_kind: "ai", ..span("1", "b", "a", "bot", "chat", "client", 10, 800) }
+        Span { peer: "api.openai.com", peer_kind: "http", ..span("1", "c", "b", "bot", "POST", "client", 20, 780) }
+    ]
+    let .Some(s) = sum_up(spans, mut book) else { return assert false }
+    assert s.parts.len() == 2 && s.parts.any({ p => p.node == "openai" && p.kind == "ai" && p.calls == 1 && p.own == 800 * MSEC }) && s.edges.len() == 1
+}
+
+test "secrets, query strings and what people say to a model are not kept" {
+    assert redact("gen_ai.input.messages", "hi").is_none() && redact("gen_ai.prompt.0.content", "hi").is_none()
+    assert redact("http.request.header.authorization", "Bearer x") == .Some("[removed]")
+    assert redact("url.full", "http://a/b?token=1") == .Some("http://a/b") && redact("url.query", "a=1").is_none()
+    assert redact("gen_ai.usage.input_tokens", "12") == .Some("12")
+    assert host_of("https://me:pw@db.example.com:5432/x") == "db.example.com:5432" && host_of("api.test") == "api.test"
+}
+
+test "numbers people read" {
+    assert ms(1900 * MSEC) == "1.9 s" && ms(12 * MSEC) == "12 ms" && ms(4200000) == "4.2 ms" && ms(0) == "0.0 ms" && ms(12000 * MSEC) == "12 s"
+    assert percent(410) == "41%" && percent(1) == "0.1%" && percent(0) == "0%"
+    let xs: Vec<u64> = [5, 1, 9]
+    assert p95(mut xs) == 9
+}

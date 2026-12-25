@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TraceBlood: what broke, and why</title>
+<meta name="description" content="Open-source observability that names the cause and shows the evidence, on data you own. In early development.">
+<meta name="theme-color" content="#0b0b0b">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 32'%3E%3Cpath d='M13 0C17 8 25 13 25 20.500A12 11.500 0 0 1 1 20.500C1 13 9 8 13 0Z' fill='%23dc1f3a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header class="hero">
+    <div id="blood" aria-hidden="true"></div>
+    <h1 class="name">
+      <svg viewBox="0 0 26 32" aria-hidden="true"><path d="M13 0C17 8 25 13 25 20.5A12 11.5 0 0 1 1 20.5C1 13 9 8 13 0Z" fill="currentColor"/><path d="M0 21H8L10.500 15L14.500 27L17 21H26" fill="none" stroke="#0b0b0b" stroke-width="2.200"/></svg>
+      TraceBlood
+    </h1>
+    <p class="lead">
+      something broke. it tells you <span class="stamp">what</span> and <span class="stamp">why</span>.<br>
+      <span class="stamp">traces</span>, <span class="stamp">logs</span> and <span class="stamp">AI calls</span> in one place.<br>
+      open source. the data stays in <span class="stamp">your own bucket</span>.
+    </p>
+    <p class="note"><span class="hot">early. there is nothing to install yet.</span> this page shows what we are building. its incidents, numbers and costs are made up, except under <a href="#today">today</a>.</p>
+    <nav class="links" aria-label="Sections"><a href="#incident">try an incident ↓</a><a href="#ai">AI calls ↓</a><a href="#check">check it yourself ↓</a><a href="#today">what works today ↓</a></nav>
+  </header>
+
+  <section id="incident">
+    <div class="side">
+      <h2>One answer</h2>
+      <p>not forty charts. the cause, the evidence, and what was ruled out.</p>
+      <p>no language model decides. the same data always gives the same answer.</p>
+    </div>
+    <div>
+      <div class="tabs" role="tablist" aria-label="Fault" id="faults"></div>
+      <p class="say"><span id="story"></span> <b>pick a service.</b></p>
+      <div class="map" id="map"></div>
+      <p class="facts" id="facts" aria-live="polite"></p>
+      <div class="verdict" id="verdict" role="tabpanel" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <section id="trace">
+    <div class="side">
+      <h2>Follow one request</h2>
+      <p>every step of it, across every service, with its logs in place.</p>
+      <p>red is time spent waiting on the cause.</p>
+    </div>
+    <div>
+      <p class="say">one slow checkout, 2.31 seconds. <b>open a step.</b></p>
+      <div id="waterfall"></div>
+    </div>
+  </section>
+
+  <section id="ai">
+    <div class="side">
+      <h2>AI calls</h2>
+      <p>a model is one more thing that can be slow, fail or cost too much.</p>
+      <p>so it is traced like one. prompts and answers are not stored.</p>
+    </div>
+    <div>
+      <div class="tabs" role="tablist" aria-label="AI calls" id="aitabs"></div>
+      <div id="aibody" role="tabpanel"></div>
+    </div>
+  </section>
+
+  <section id="check">
+    <div class="side">
+      <h2>Check it yourself</h2>
+      <p>each piece of evidence comes with its query.</p>
+      <p>the tables are standard Iceberg. uninstall us and they still open.</p>
+    </div>
+    <div>
+      <div class="tabs" role="tablist" aria-label="Evidence" id="sqltabs"></div>
+      <div id="sqlbody" role="tabpanel"></div>
+    </div>
+  </section>
+
+  <section id="today">
+    <div class="side">
+      <h2>Today</h2>
+      <p>nothing here is made up.</p>
+      <p>measured on an Apple M5 on 25 December 2026.</p>
+    </div>
+    <div>
+      <div class="step"><span class="stamp">works</span><span class="gray">see</span><span>one command, and an unmodified Python app is on the map. macOS and Linux.</span></div>
+      <div class="step"><span class="stamp">works</span><span class="gray">keep</span><span>killed 31 times while receiving 50,442 steps. none lost, none doubled.</span></div>
+      <div class="step"><span class="stamp">works</span><span class="gray">explain</span><span>12 of 12 test faults named, about 6 seconds after each began. we wrote those faults ourselves. unknown ones will be harder.</span></div>
+      <div class="step"><span class="gray">next</span><span class="gray">prove</span><span>faults written by others. it has to beat the obvious guess, or the obvious guess ships instead.</span></div>
+      <div class="step"><span class="gray">then</span><span class="gray">keep more</span><span>logs and history in your bucket, in tables other tools can read.</span></div>
+      <div class="step"><span class="gray">later</span><span class="gray">count</span><span>AI cost. a public accuracy score with every release.</span></div>
+    </div>
+  </section>
+</main>
+<footer><span>TraceBlood. Apache-2.0.</span><span>being written in <a href="https://blood-lang.org">Blood ↗</a>. an independent project.</span></footer>
+<script src="organ.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,110 @@
+/// TraceBlood: what broke, and why. `serve` collects traces and answers; `run` starts an app so that
+/// it sends them.
+namespace traceblood
+
+pub const VERSION: str = "0.1.0"
+/// Where OpenTelemetry sends by default, so apps need no address.
+priv const PORT: u16 = 4318
+
+priv const HELP: str = r#"traceblood: what broke, and why
+
+  traceblood serve [options]            collect traces, and show them at http://localhost:4318
+  traceblood run [options] -- COMMAND   start a Python app so that it sends its traces
+  traceblood version
+
+serve
+  --port N        listen here (4318)
+  --data DIR      keep traces here (~/.traceblood/data)
+  --keep DAYS     delete older ones (7)
+  --now SECONDS   how much of the latest time counts as now (30)
+  --before SECONDS  how much before that counts as normal (900)
+
+run
+  --name NAME     the service's name (the folder's name)
+  --version V     its version (from git, if there is one)
+  --to URL        where TraceBlood listens (http://127.0.0.1:4318)
+"#
+
+/// Why the program can't go on. Printed, with exit status 2.
+priv struct Stop { message: str }
+
+/// Options as `--name value`, up to `--` or the first word without dashes; the rest is returned.
+priv fn options(args: Vec<str>, known: Vec<str>) -> (Map<str, str>, Vec<str>) fails { Stop } {
+    let out = Map.new<str, str>()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { return (move out, args.slice(i + 1, args.len())) }
+        if !a.starts_with("--") { return (move out, args.slice(i, args.len())) }
+        let name = a[2..a.len()].clone()
+        if !known.contains(name) { fail Stop { message: "there is no option $a. try: traceblood help" } }
+        if i + 1 >= args.len() { fail Stop { message: "$a needs a value" } }
+        out.insert(move name, args[i + 1].clone())
+        i += 2
+    }
+    (move out, [])
+}
+
+priv fn number(o: Map<str, str>, name: str, usual: u64, least: u64, most: u64) -> u64 fails { Stop } {
+    let .Some(v) = o.lookup(name) else { return usual }
+    let n = std.num.parse_u64(v) ?? std.u64.MAX
+    if n < least || n > most { fail Stop { message: "--$name must be a number from $least to $most" } }
+    n
+}
+
+priv fn home() -> str needs { std.sys.Env } fails { Stop } {
+    std.sys.Env.var("HOME") ?? fail Stop { message: "HOME is not set, so say where to keep data with --data" }
+}
+
+priv fn serve(args: Vec<str>) needs { std.sys.Host } fails { Stop } {
+    let (o, rest) = options(args, ["port", "data", "keep", "now", "before"])?
+    if !rest.is_empty() { fail Stop { message: "serve takes no \"${rest[0]}\"" } }
+    let port = number(o, "port", PORT.to_u64(), 1, 65535)?.to_u16()
+    let window = Window { now: number(o, "now", 30, 5, 3600)?, before: number(o, "before", 900, 20, 86400)? }
+    let keep = number(o, "keep", 7, 1, 3650)? * 86400
+    let dir = if o.lookup("data") is .Some(d) { d } else { "${home()?}/.traceblood/data" }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        provide { KeepOnDisk(dir, window), Web } {
+            let listener = http.listen(port)?
+            defer std.sys.Net.close_quiet(move listener)
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            std.sys.Stdio.eprintln("traceblood $VERSION is listening. open http://localhost:$port\ntraces are kept in $dir")
+            http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(1000), config: http.Config { max_body: MAX_BODY } }, { _ => if Keeper.tick(keep) { .Continue } else { .Stop } })?
+        }
+    } catch {
+        kv.Error.Locked => fail Stop { message: "another traceblood is using $dir" }
+        std.sys.IoError { path, kind } => fail Stop { message: "can't start: $kind $path (is port $port in use?)" }
+        kv.Error.Corrupt => fail Stop { message: "the data in $dir is damaged. nothing was changed" }
+        kv.Error.Io => fail Stop { message: "can't read or write $dir" }
+        _ => fail Stop { message: "can't start" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = if args.is_empty() { "help" } else { args[0].clone() }
+        try {
+            match mode {
+                "serve" => serve(args)?
+                "run" => {
+                    let (o, cmd) = options(args, ["name", "version", "to"])?
+                    if cmd.is_empty() { fail Stop { message: "say what to run: traceblood run -- python app.py" } }
+                    let why = provide { ExecSys } { run_app(o, cmd) }
+                    fail Stop { message: "can't start ${cmd[0]}: ${if why == -2 { "there is no such program" } else { "error ${-why}" }}" }
+                }
+                "version" | "--version" => std.sys.Stdio.eprintln("traceblood $VERSION")
+                "help" | "--help" | "-h" => std.sys.Stdio.eprintln(HELP)
+                _ => fail Stop { message: "there is no \"$mode\". try: traceblood help" }
+            }
+            0u8
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("traceblood: $message")
+                2u8
+            }
+        }
+    }
+}
