@@ -1,0 +1,14 @@
+name: Feature request
+description: Something you'd like it to show or do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What were you trying to find out?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How do you imagine it?

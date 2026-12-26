@@ -37,3 +37,8 @@ Newest last. Each says what was chosen, and what would change our mind.
 21. **A call the gateway refused itself, over a budget for example, is its own doing** and not the provider's.
 22. **Tools run by LiteLLM are not AI calls.** They are in the same log, cost nothing, and more than doubled the
     number of calls on a real gateway.
+23. **A call opens with details that charts don't need.** They stay on disk, so 200,000 calls still fit in memory. The
+    parts of LiteLLM's log that differ between versions are read loosely: a missing detail must not lose a call.
+24. **The tools of a question are shown with its call.** LiteLLM gives both the same session. On a real gateway the
+    model took 0.8 s and a tool 9.3 s, which the call alone would have hidden.
+25. **The same trouble back within a minute is the same incident.**

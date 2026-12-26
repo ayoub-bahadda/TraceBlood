@@ -1,0 +1,23 @@
+name: Wrong cause
+description: TraceBlood blamed the wrong thing, or missed a problem
+labels: [wrong-cause]
+body:
+  - type: markdown
+    attributes:
+      value: These are the most useful reports there are. Each one becomes a test.
+  - type: textarea
+    id: said
+    attributes:
+      label: What did it say, with its reasons?
+    validations:
+      required: true
+  - type: textarea
+    id: real
+    attributes:
+      label: What was the real cause, and how do you know?
+    validations:
+      required: true
+  - type: textarea
+    id: shape
+    attributes:
+      label: Which services call which?

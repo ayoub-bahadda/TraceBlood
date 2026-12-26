@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Test and build on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Generated pages are up to date
+        run: |
+          tools/assets.sh
+          git diff --exit-code src/assets.blood
+
+      - name: Scripts parse
+        run: |
+          for f in ui/*.js site/*.js; do node --check "$f"; done
+          python3 -m compileall -q lab examples
+          for f in tools/*.sh lab/*.sh lab/*/*.sh; do sh -n "$f"; done
+
+      - name: Check, lint, test and build
+        run: make linux
+
+      - name: The program starts and answers
+        run: |
+          build/linux/traceblood serve --data "$RUNNER_TEMP/data" &
+          for i in $(seq 20); do curl -fsS http://127.0.0.1:4318/api/state && exit 0; sleep 1; done
+          exit 1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: traceblood-linux-x86_64
+          path: build/linux/traceblood
