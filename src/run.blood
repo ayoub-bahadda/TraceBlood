@@ -5,12 +5,17 @@ namespace traceblood
 pub extern service ExecSys { fn exec(what: [u8]) -> i32 = "traceblood_exec" }
 
 /// Runs a small shell script and returns what it printed; its messages go to the terminal.
-priv fn shell(script: str, args: Vec<str>) -> str needs { std.sys.Process } {
+priv fn shell(script: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } {
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", script.clone(), "traceblood"]
     for a in args { cmd.args.push(a.clone()) }
     cmd.stderr = .Inherit
-    try { std.sys.Process.run_status(cmd)?.stdout.trim() } catch { _ => "" }
+    try { std.sys.Process.run_status(cmd)?.stdout.trim() } catch {
+        e => {
+            std.sys.Stdio.eprintln("traceblood: can't run /bin/sh: $e")
+            ""
+        }
+    }
 }
 
 /// `set` entries for the environment that aren't there yet, `NAME=value`.
@@ -54,7 +59,7 @@ pub fn packed(env: Vec<str>, cmd: Vec<str>) -> Vec<u8> {
 }
 
 /// Becomes `cmd`. Returns only if that fails, with the reason's number.
-pub fn run_app(o: Map<str, str>, cmd: Vec<str>) -> i32 needs { std.sys.Process, std.sys.Env, ExecSys } {
+pub fn run_app(o: Map<str, str>, cmd: Vec<str>) -> i32 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, ExecSys } {
     let start = shell(PYTHON_SH, [cmd[0].clone()])
     let folder = shell("basename \"$$PWD\"", [])
     let version = shell("git describe --always --dirty --abbrev=7 2>/dev/null", [])

@@ -10,6 +10,12 @@ namespace traceblood
     user_api_key_user_id: Option<str> = .None
     user_api_key_user_email: Option<str> = .None
     error_information: Option<LogProblem> = .None
+    user_agent: Option<str> = .None
+    // Read loosely: their content differs between versions, and it is not worth losing a call for.
+    usage_object: Option<std.json.Value> = .None
+    cost_breakdown: Option<std.json.Value> = .None
+    attempted_retries: Option<std.json.Value> = .None
+    attempted_fallbacks: Option<std.json.Value> = .None
 }
 /// One line of LiteLLM's spend logs. What isn't listed here, prompts included, is never looked at.
 @derive(std.Json) pub struct LogLine {
@@ -27,6 +33,10 @@ namespace traceblood
     end_user: Option<str> = .None
     status: Option<str> = .None
     cache_hit: Option<str> = .None
+    completionStartTime: Option<str> = .None
+    api_base: Option<str> = .None
+    session_id: Option<str> = .None
+    mcp_namespaced_tool_name: Option<str> = .None
     metadata: Option<LogMeta> = .None
 }
 @derive(std.Json) pub struct LogPage { data: Vec<LogLine> = [] }
@@ -42,13 +52,60 @@ priv fn time_ns(s: str) -> u64 {
     std.num.max<i64>(t.ns, 0).to_u64()
 }
 
+/// The number or text at `keys` inside `v`, or `""`.
+priv fn dig(v: Option<std.json.Value>, keys: [str]) -> str {
+    let .Some(at) = v.clone() else { return "" }
+    for k in keys { at = try { at.get(k)?.clone() } catch { std.NotFound { .. } => return "" } }
+    if at.as_str() is .Some(s) { return s.clone() }
+    if at.as_f64() is .Some(_) { "$at" } else { "" }
+}
+
+/// Tools that LiteLLM runs are in the same log as the calls.
+priv fn LogLine.is_tool(l: LogLine) -> bool { first_of([l.call_type.clone()]).contains("mcp") || first_of([l.model.clone()]).starts_with("MCP: ") }
+
+/// The use of a tool that a line describes, if it can be told which call it belongs to.
+pub fn LogLine.used(l: LogLine, from: str) -> Option<Fact> {
+    let at = time_ns(l.startTime)
+    let session = first_of([l.session_id.clone()])
+    if !l.is_tool() || at == 0 || l.request_id.is_empty() || session.is_empty() { return .None }
+    let model = first_of([l.model.clone()])
+    let named = first_of([l.mcp_namespaced_tool_name.clone(), if model.starts_with("MCP: ") { .Some(model[5..model.len()].clone()) } else { .None }, l.call_type.clone()])
+    let m = l.metadata ?? LogMeta {}
+    let failed = first_of([l.status.clone(), m.status.clone()]) == "failure"
+    let wrong = m.error_information ?? LogProblem {}
+    .Some(Fact {
+        trace: "litellm:$from", id: clip(l.request_id, 200), at, took: time_ns(l.endTime ?? "").saturating_sub(at), failed, tool: clip(named, 200), session, service: from.clone()
+        error: if failed { tidy("${first_of([wrong.error_class.clone()])}: ${first_of([wrong.error_message.clone()])}") } else { "" }
+    })
+}
+
+/// What is worth knowing about one call beyond what every chart uses. Amounts are dollars, times nanoseconds.
+priv fn LogLine.details(l: LogLine, m: LogMeta, at: u64) -> Vec<Attr> {
+    let wrong = m.error_information ?? LogProblem {}
+    let first = time_ns(l.completionStartTime ?? "")
+    let all: Vec<(str, str)> = [
+        ("first", if first > at { "${first - at}" } else { "" })
+        ("cached", first_of([.Some(dig(m.usage_object, ["cache_read_input_tokens"])), .Some(dig(m.usage_object, ["prompt_tokens_details", "cached_tokens"]))]))
+        ("cache_written", dig(m.usage_object, ["cache_creation_input_tokens"]))
+        ("reasoning", dig(m.usage_object, ["completion_tokens_details", "reasoning_tokens"]))
+        ("cost_input", dig(m.cost_breakdown, ["input_cost"])), ("cost_output", dig(m.cost_breakdown, ["output_cost"]))
+        ("cost_cached", dig(m.cost_breakdown, ["cache_read_cost"])), ("cost_cache_written", dig(m.cost_breakdown, ["cache_creation_cost"]))
+        ("cost_tools", dig(m.cost_breakdown, ["tool_usage_cost"]))
+        ("asked_for", first_of([l.model_group.clone()])), ("program", first_of([m.user_agent.clone()])), ("sent_to", host_of(first_of([l.api_base.clone()])))
+        ("retries", dig(m.attempted_retries, [])), ("fallbacks", dig(m.attempted_fallbacks, []))
+        ("error", first_of([wrong.error_message.clone()])), ("error_code", dig(wrong.error_code, []))
+    ]
+    let out: Vec<Attr> = []
+    for a in all { if !a.1.is_empty() { out.push(Attr { k: a.0.clone(), v: clip(a.1, 2000) }) } }
+    out
+}
+
 /// The call a line describes. `.None` for what isn't a call to a model.
 pub fn LogLine.call(l: LogLine, from: str) -> Option<Fact> {
     let at = time_ns(l.startTime)
     let model = first_of([l.model.clone(), l.model_group.clone()])
     if at == 0 || model.is_empty() || l.request_id.is_empty() { return .None }
-    // Tools that LiteLLM runs are in the same log. They are not calls to a model.
-    if first_of([l.call_type.clone()]).contains("mcp") || model.starts_with("MCP: ") { return .None }
+    if l.is_tool() { return .None }
     let own = try { model.find("/")? + 1 } catch { std.NotFound { .. } => 0u64 }
     let m = l.metadata ?? LogMeta {}
     let failed = first_of([l.status.clone(), m.status.clone()]) == "failure"
@@ -65,6 +122,7 @@ pub fn LogLine.call(l: LogLine, from: str) -> Option<Fact> {
         user: first_of([l.end_user.clone(), m.user_api_key_user_email.clone(), l.user.clone(), m.user_api_key_user_id.clone()])
         team: first_of([m.user_api_key_team_alias.clone(), m.user_api_key_team_id.clone()]), key: first_of([m.user_api_key_alias.clone()])
         input, output, cost, hit, priced: cost > 0 || hit || input + output == 0
+        session: first_of([l.session_id.clone()]), more: l.details(m, at)
     })
 }
 
@@ -98,7 +156,7 @@ priv fn fetch_calls(gate: str, name: str, secret: str, to_url: str, from: u64, t
         if got.status != 200 { fail Trouble { say: explain(got.status) } }
         let logs = try { std.json.decode<LogPage>(std.bytes.to_str(got.body)?)? } catch { _ => fail Trouble { say: "LiteLLM's answer is not a spend log" } }
         let calls: Vec<Fact> = []
-        for l in logs.data { if l.call(name) is .Some(f) { calls.push(f) } }
+        for l in logs.data { if l.call(name) is .Some(f) { calls.push(f) } else if l.used(name) is .Some(f) { calls.push(f) } }
         if !calls.is_empty() {
             let put = try { http.Client.execute(http.ClientRequest.post("$to_url/api/calls").with_json(calls))? } catch { e => fail Trouble { say: "can't reach TraceBlood at $to_url: $e" } }
             if put.status != 200 { fail Trouble { say: "TraceBlood did not take the calls (HTTP ${put.status})" } }

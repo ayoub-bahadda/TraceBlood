@@ -178,3 +178,59 @@ test "the past is fetched once, in pieces without gaps" {
     for i in 1..parts.len() { assert parts[i].0 == parts[i - 1].1 }
     assert parts_of(T0, 0).is_empty()
 }
+
+priv const LOG: str = r#"{"data":[
+{"request_id":"msg_1","call_type":"anthropic_messages","spend":0.0042112,"prompt_tokens":25900,"completion_tokens":38,"startTime":"2026-12-26T01:28:55.047+00:00","endTime":"2026-12-26T01:28:55.851+00:00","completionStartTime":"2026-12-26T01:28:55.147+00:00","model":"vertex_ai/claude-sonnet-5-5","model_group":"claude-sonnet-5-5","custom_llm_provider":"vertex_ai","api_base":"https://aiplatform.googleapis.com/v1/projects/private-name/x:rawPredict","session_id":"s1","messages":{"q":"SECRET"},"metadata":{"user_agent":"Anthropic/JS 0.91.1","attempted_retries":0,"usage_object":{"cache_read_input_tokens":25382,"cache_creation_input_tokens":514,"completion_tokens_details":{"reasoning_tokens":0}},"cost_breakdown":{"input_cost":0.0038312,"output_cost":0.00038,"cache_read_cost":0.0025382,"cache_creation_cost":0.001285}}},
+{"request_id":"t1","call_type":"call_mcp_tool","spend":0,"startTime":"2026-12-26T01:28:56Z","endTime":"2026-12-26T01:28:57Z","model":"MCP: propose_backend","mcp_namespaced_tool_name":"gcp-propose_backend","session_id":"s1","metadata":{}},
+{"request_id":"t2","call_type":"list_mcp_tools","startTime":"2026-12-26T01:28:54Z","model":"MCP: list_tools","session_id":"s1"},
+{"request_id":"t3","call_type":"call_mcp_tool","startTime":"2026-12-26T01:28:54Z","model":"MCP: other","session_id":"s2"},
+{"request_id":"t4","call_type":"call_mcp_tool","startTime":"2026-12-26T01:28:54Z","model":"MCP: alone"},
+{"request_id":"odd","startTime":"2026-12-26T01:28:54Z","model":"m","metadata":{"usage_object":[1],"cost_breakdown":"none","attempted_retries":"x"}}]}"#
+
+priv fn from_log(text: str) -> Vec<Fact> fails { std.json.Bad } {
+    let out: Vec<Fact> = []
+    for l in std.json.decode<LogPage>(text)?.data { if l.call("prod") is .Some(f) { out.push(f) } else if l.used("prod") is .Some(f) { out.push(f) } }
+    out
+}
+
+priv fn detail(f: Fact, k: str) -> str {
+    for a in f.more { if a.k == k { return a.v.clone() } }
+    ""
+}
+
+test "the details of a call are read, however odd, and never what was asked" {
+    let all = from_log(LOG)?
+    assert all.len() == 5
+    let f = all[0].clone()
+    assert detail(f, "first") == "100000000" && detail(f, "cached") == "25382" && detail(f, "cache_written") == "514" && detail(f, "cost_cached") == "0.0025382"
+    assert detail(f, "program") == "Anthropic/JS 0.91.1" && detail(f, "sent_to") == "aiplatform.googleapis.com" && detail(f, "retries") == "0" && f.session == "s1"
+    assert all[1].tool == "gcp-propose_backend" && all[1].took == 1000000000 && all[2].tool == "list_tools" && all[4].model == "m"
+    assert !std.json.encode(all).contains("SECRET") && !std.json.encode(all).contains("private-name")
+}
+
+test "a call opens with its details and the tools used with it, and tools are not calls" {
+    provide { std.sys.MemFs } {
+        let all = from_log(LOG)?
+        let now = all[0].at + M
+        // As an earlier version stored it.
+        let bare = Fact { more: [], session: "", ..all[0].clone() }
+        {
+            let s = Store.open("/data", Window {}, now)?
+            defer Store.close(move s)
+            assert s.take_calls([bare])?.new == 1
+            assert s.take_calls(all.clone())? == Taken { new: 1, repeated: 1 }
+            assert s.take_calls(all.clone())? == Taken { new: 0, repeated: 5 }
+            assert s.calls.all.len() == 2 && s.tools.all.len() == 3 && s.calls.all.all({ x => x.more.is_empty() })
+        }
+        let t = Store.open("/data", Window {}, now)?
+        defer Store.close(move t)
+        let .Some(c) = t.call("msg_1")? else { return assert false }
+        assert detail(c.call, "cached") == "25382" && c.around.map({ x => x.id.clone() }) == ["t2", "msg_1", "t1"]
+        assert t.call("nope")?.is_none() && t.calls.all.len() == 2
+        let _ = t.forget(1, now + 2 * M)?
+        assert t.calls.all.is_empty() && t.tools.all.is_empty() && t.call("msg_1")?.is_none()
+        let left: u64 = 0
+        let _ = t.db.scan_prefix_each(b"", { _k, _v => left += 1 })?
+        assert left == 0
+    }
+}

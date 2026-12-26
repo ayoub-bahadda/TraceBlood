@@ -128,7 +128,7 @@ function records(p, rows) {
   if (!rows.length) return empty()
   const ai = p.source === 'calls', head = ai ? ['time', 'person', 'model', 'key', 'tokens', 'cost', 'took'] : ['time', 'request', 'why', 'took']
   return el('div', { className: 'records' }, el('table', {}, el('thead', {}, el('tr', {}, ...head.map((h) => el('th', { scope: 'col' }, h)))), el('tbody', {}, ...rows.map((r) => {
-    const go = r.trace && !r.trace.startsWith('litellm:') ? { href: '#/request/' + r.trace } : {}, at = el('a', { className: 'gray', ...go }, when(r.at / 1e6))
+    const at = el('a', { href: ai ? callLink(r) : '#/request/' + r.trace }, when(r.at / 1e6))
     return el('tr', {}, ...(ai ? [at, r.user || 'not set', el('span', {}, r.model, r.failed ? el('span', { className: 'hot', title: r.error }, '  ' + (r.error || 'failed')) : r.hit ? el('span', { className: 'gray' }, '  cached') : ''), r.key || 'not set', r.failed ? '' : `${count(r.input)} → ${count(r.output)}`, r.failed ? '' : r.priced ? money(r.cost) : 'unknown', ms(r.took / 1e3)]
       : [at, el('span', {}, r.service, ' ', el('span', { className: 'gray' }, r.name)), el('span', { className: 'hot' }, r.error), ms(r.took / 1e3)]).map((c) => el('td', {}, c)))
   }))))

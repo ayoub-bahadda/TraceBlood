@@ -31,7 +31,16 @@ namespace traceblood
     /// What the key has spent before this call and may spend, in billionths of a dollar; 0 for no limit.
     spent: u64 = 0
     budget: u64 = 0
+    /// What a gateway did for one question has this in common: the calls to models and the tools they used.
+    session: str = ""
+    /// The tool, for a record that is not a call to a model but the use of a tool.
+    tool: str = ""
+    /// Details for looking at one call. On disk only.
+    more: Vec<Attr> = []
 }
+
+/// `f` as it is held in memory.
+pub fn Fact.brief(f: Fact) -> Fact { if f.more.is_empty() { f.clone() } else { Fact { more: [], ..f.clone() } } }
 
 /// Billionths of a dollar, or 0 for what isn't an amount.
 pub fn nanos(dollars: str) -> u64 {

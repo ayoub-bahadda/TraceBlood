@@ -108,6 +108,11 @@ const list = (items) => el('ul', { style: 'padding:0' }, ...items.map((x) => el(
 const links = (ids) => ids.flatMap((id, i) => [i ? '  ' : '', el('a', { href: '#/request/' + id }, id.slice(0, 8))])
 
 function first() {
+  if (state.calls) {
+    $('head').replaceChildren(el('span', { className: 'stamp calm' }, 'connected'), el('h1', {}, `${some(state.calls, 'AI call')} so far.`), el('p', { className: 'soft' }, el('a', { href: '#/calls' }, 'see every call'), ', or ', el('a', { href: '#/boards/ai' }, 'cost and usage')),
+      el('p', { className: 'gray' }, 'this page draws whole requests through your services. a list of calls does not have those.'))
+    return
+  }
   const cmd = 'traceblood run -- python app.py'
   $('head').replaceChildren(el('span', { className: 'stamp calm' }, 'waiting'), el('h1', {}, 'no requests yet. start a Python app like this:'),
     el('pre', {}, cmd, ' ', el('button', { type: 'button', className: 'copy', onclick: (e) => { navigator.clipboard?.writeText(cmd); e.target.textContent = 'copied' } }, 'copy')), el('p', { className: 'soft' }, 'then use the app. what it does shows up here a few seconds later.'))
@@ -151,9 +156,14 @@ function past() {
 
 // ---------- requests ----------
 
+/** Whole requests, or only the calls to models in them. */
+const kinds = (now) => el('p', { className: 'tabs kinds' }, ...[['requests', 'whole requests'], ['calls', 'AI calls']].map(([page, name]) => el('a', { href: '#/' + page, ...(page === now ? { 'aria-current': 'true' } : {}) }, name)))
+
 async function requests(service) {
+  const seen = service ? [] : await ask('/api/sources'), ai = seen.some((s) => s.calls)
+  if (ai && !seen.some((s) => s.requests)) return calls()
   const page = $('page'), body = el('div', {}), bar = el('div', { className: 'tabs' })
-  page.replaceChildren(el('h1', {}, service ? 'requests through ' + service : 'requests'), bar, body)
+  page.replaceChildren(el('h1', {}, service ? 'requests through ' + service : 'requests'), ai ? kinds('requests') : '', bar, body)
   const load = async (only) => {
     const rows = await ask(`/api/traces?only=${only}&service=${encodeURIComponent(service)}`), top = Math.max(1, ...rows.map((r) => r.took))
     body.replaceChildren(...rows.map((r) => {
@@ -162,6 +172,48 @@ async function requests(service) {
     }), ...(rows.length ? [] : [el('p', { className: 'soft' }, only === 'failed' ? 'none failed.' : 'none yet.')]))
   }
   tabs(bar, ['newest', 'slowest', 'failed'], (i) => load(['', 'slow', 'failed'][i]).catch(oops))
+}
+
+// ---------- calls to models ----------
+
+const callLink = (r) => r.trace.startsWith('litellm:') ? '#/call/' + encodeURIComponent(r.id) : '#/request/' + r.trace
+
+async function calls() {
+  const whole = (await ask('/api/sources')).some((s) => s.requests), page = $('page'), body = el('div', {}), bar = el('div', { className: 'tabs' })
+  page.replaceChildren(el('h1', {}, 'AI calls'), whole ? kinds('calls') : '', bar, body)
+  const load = async (more) => {
+    const rows = await ask(`/api/records?source=calls&from=0&to=${Date.now() + 60000}&limit=200${more}`), top = Math.max(1, ...rows.map((r) => r.took))
+    body.replaceChildren(...rows.map((r) => {
+      const fill = el('i', { className: r.failed ? 'bad' : '' }); fill.style.width = r.took / top * 100 + '%'
+      return el('a', { className: 'row line call', href: callLink(r) }, el('span', { className: 'gray' }, when(r.at / 1e6)), el('span', {}, r.model, ' ', r.failed ? el('span', { className: 'hot' }, r.error || 'failed') : el('span', { className: 'gray' }, [r.user, r.key].filter(Boolean).join(', '))),
+        el('span', { className: 'right gray' }, r.failed ? '' : `${count(r.input)} → ${count(r.output)}`), el('span', { className: 'right' }, r.failed ? '' : r.priced ? money(r.cost) : 'no price'), el('span', { className: 'track' }, fill), el('span', { className: 'right soft' }, ms(r.took / 1e3)))
+    }), ...(rows.length ? [] : [el('p', { className: 'soft' }, 'none.')]))
+  }
+  tabs(bar, ['newest', 'slowest', 'most expensive', 'failed'], (i) => load(['', '&sort=took', '&sort=cost', '&is=result:failed'][i]).catch(oops))
+}
+
+async function call(id) {
+  const { call: c, around } = await ask('/api/calls?id=' + encodeURIComponent(id)), d = Object.fromEntries(c.more.map((a) => [a.k, a.v]))
+  const start = around[0].at, all = Math.max(1, ...around.map((x) => x.at + x.took - start)), usd = (v) => money(Math.round(v * 1e9))
+  const line = (x) => {
+    const bar = el('i', { className: x.failed ? 'bad' : '' }); bar.style.left = (x.at - start) / all * 100 + '%'; bar.style.width = Math.max(.25, x.took / all * 100) + '%'
+    const me = x.id === c.id, what = el('span', {}, el('span', { className: x.failed ? 'hot' : me ? '' : 'soft' }, x.tool || x.model), ' ', el('span', { className: x.failed ? 'hot' : 'gray' }, x.failed ? x.error : x.tool ? 'tool' : me && around.length > 1 ? 'this call' : 'AI call'))
+    return el(x.tool || me ? 'div' : 'a', { className: 'row', ...(x.tool || me ? {} : { href: callLink(x) }) }, what, el('span', { className: 'track' }, bar), el('span', { className: 'right soft' }, ms(x.took / 1e3)))
+  }
+  // LiteLLM counts what the cache cost as part of the input.
+  const cache = (+d.cost_cached || 0) + (+d.cost_cache_written || 0), input = d.cost_input - cache
+  const group = (name, rows) => { const known = rows.filter(([, v]) => v); return known.length ? el('div', {}, el('h4', {}, name), el('dl', {}, ...known.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]))) : '' }
+  const some0 = (v, say) => +v ? say(+v) : ''
+  const tools = around.filter((x) => x.tool).length, others = around.length - tools - 1
+  $('page').replaceChildren(el('h1', {}, c.model), el('p', { className: 'soft' }, `${new Date(c.at / 1e6).toLocaleString([], { dateStyle: 'medium', timeStyle: 'medium' })}. it ${c.failed ? 'failed after' : 'took'} ${ms(c.took / 1e3)}${c.failed ? '' : c.priced ? ` and cost ${money(c.cost)}` : '. its price is not known'}.`),
+    c.failed ? el('p', { className: 'hot' }, d.error || c.error) : '',
+    el('div', { className: 'steps' }, ...around.map(line)),
+    el('div', { className: 'about' },
+      group('tokens', [['in', c.failed ? '' : c.input.toLocaleString('en')], ['of these, from cache', some0(d.cached, (v) => `${v.toLocaleString('en')} (${Math.round(v / c.input * 100)}%)`)], ['written to cache', some0(d.cache_written, (v) => v.toLocaleString('en'))], ['out', c.failed ? '' : c.output.toLocaleString('en')], ['of these, thinking', some0(d.reasoning, (v) => v.toLocaleString('en'))]]),
+      group('cost', d.cost_input === undefined || c.failed ? [['total', !c.failed && c.priced ? money(c.cost) : '']] : [['new input', usd(input < 0 ? d.cost_input : input)], ['read from cache', some0(d.cost_cached, usd)], ['written to cache', some0(d.cost_cache_written, usd)], ['output', usd(d.cost_output || 0)], ['tools', some0(d.cost_tools, usd)], ['total', money(c.cost)]]),
+      group('who', [['person', c.user || 'not set'], ['team', c.team || 'not set'], ['API key', c.key || 'not set'], ['program', d.program]]),
+      group('how', [['first word after', d.first && c.took - d.first > 5e6 ? ms(d.first / 1e3) : ''], ['asked for', d.asked_for], ['provider', c.provider], ['sent to', d.sent_to], ['kind', c.name], ['retries', some0(d.retries, String)], ['other models tried', some0(d.fallbacks, String)], ['error code', d.error_code], ['LiteLLM id', c.id]])),
+    el('p', { className: 'gray say' }, `${tools || others ? `${[tools ? some(tools, 'tool step') : '', others ? some(others, 'other AI call') : ''].filter(Boolean).join(' and ')} belong to the same question. ` : ''}TraceBlood does not store the question or the answer.`))
 }
 
 /** Framework chatter: true, but not worth a line unless asked for. */
@@ -206,12 +258,12 @@ const oops = (e) => $('page').replaceChildren(el('h1', {}, 'that did not work.')
 async function route() {
   const [, page = '', arg = ''] = location.hash.split('/'), here = page === ''
   $('now').hidden = !here; $('page').hidden = here
-  for (const a of $('nav').children) a.toggleAttribute('aria-current', a.getAttribute('href') === '#/' + (page === 'request' ? 'requests' : page))
+  for (const a of $('nav').children) a.toggleAttribute('aria-current', a.getAttribute('href') === '#/' + (['request', 'call', 'calls'].includes(page) ? 'requests' : page))
   document.body.classList.remove('with-editor')
   scrollTo(0, 0)
   if (here) { if (state) show(); wake(); return }
   $('page').replaceChildren(el('p', { className: 'soft' }, 'looking…'))
-  const open = { request, boards: dashboards, connect }[page] ?? requests
+  const open = { request, call, calls, boards: dashboards, connect }[page] ?? requests
   await open(decodeURIComponent(arg)).catch(oops)
 }
 addEventListener('hashchange', route)

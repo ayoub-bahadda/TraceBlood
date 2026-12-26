@@ -2,7 +2,7 @@
 ///
 /// Keys: `s/TRACE/SPAN` a span, `p/TRACE` a trace not summed up yet, `t/START TRACE` a sum in time
 /// order, `n/TRACE` where to find a trace's sum, `i/START` an incident. `a/START TRACE/SPAN` an AI call and
-/// `r/START TRACE` a request, for dashboards; `d/ID` a dashboard.
+/// `r/START TRACE` a request, for dashboards; `u/START TRACE/SPAN` the use of a tool; `d/ID` a dashboard.
 namespace traceblood
 
 priv const SEC: u64 = 1000000000
@@ -52,6 +52,7 @@ pub linear struct Store {
     repeated: u64
     calls: Facts
     requests: Facts
+    tools: Facts
 }
 
 @derive(std.Json, Eq) pub struct Taken { new: u64, repeated: u64 }
@@ -65,7 +66,7 @@ priv fn padded(n: u64) -> str {
 }
 
 priv fn read_json<T: std.Json>(bytes: [u8]) -> Option<T> {
-    try { .Some(std.json.decode<T>(std.bytes.to_str(bytes)?)?) } catch { _ => .None }
+    try { .Some(std.json.decode<T>(std.bytes.to_str(bytes)?)?) } catch { std.json.Bad { .. } | std.Malformed { .. } => .None }
 }
 
 /// Opens the store in `dir`, creating it if needed, and picks up where the last run stopped.
@@ -82,7 +83,9 @@ pub fn Store.open(dir: str, window: Window, now: u64) -> Store needs { std.sys.F
     let incident: Option<Incident> = .None
     if !past.is_empty() && past[0].until == 0 { incident = .Some(past.remove(0) ?? Incident {}) }
     let calls = Facts {}
-    let _ = db.scan_prefix_each(b"a/", { _k, v => if read_json<Fact>(v) is .Some(x) { calls.add(x) } })?
+    let _ = db.scan_prefix_each(b"a/", { _k, v => if read_json<Fact>(v) is .Some(x) { calls.add(x.brief()) } })?
+    let tools = Facts {}
+    let _ = db.scan_prefix_each(b"u/", { _k, v => if read_json<Fact>(v) is .Some(x) { tools.add(x) } })?
     let requests = Facts {}
     let _ = db.scan_prefix_each(b"r/", { _k, v => if read_json<Fact>(v) is .Some(x) { requests.add(x) } })?
     // Traces that were still arriving.
@@ -90,7 +93,7 @@ pub fn Store.open(dir: str, window: Window, now: u64) -> Store needs { std.sys.F
     let _ = db.scan_prefix_each(b"p/", { k, _v => waiting.push(std.bytes.to_str(k[2..k.len()]) ?? "") })?
     let live = Map.new<str, Live>()
     for t in waiting { live.insert(t.clone(), Live { spans: load_trace(db, t)?, first: now, last: now }) }
-    Store { db: move db, window, live: move live, sums: move sums, book: Map.new<str, str>(), incident: move incident, last_bad: now, past: move past, stored: 0, repeated: 0, calls: move calls, requests: move requests }
+    Store { db: move db, window, live: move live, sums: move sums, book: Map.new<str, str>(), incident: move incident, last_bad: now, past: move past, stored: 0, repeated: 0, calls: move calls, requests: move requests, tools: move tools }
 }
 
 /// Everything acknowledged is on disk already, so there is nothing to report here.
@@ -138,26 +141,56 @@ pub fn Store.take(mut s: Store, move spans: Vec<Span>, now: u64) -> Taken needs 
     Taken { new: n, repeated }
 }
 
-priv fn call_key(f: Fact) -> Vec<u8> { key("a", "${padded(f.at)}${f.trace}/${f.id}") }
+priv fn call_key(f: Fact) -> Vec<u8> { key(if f.tool.is_empty() { "a" } else { "u" }, "${padded(f.at)}${f.trace}/${f.id}") }
 
-/// Calls that were not seen as traces, such as those fetched from LiteLLM. `trace` and `id` tell them apart.
+/// Calls that were not seen as traces, such as those fetched from LiteLLM, and the tools used with them.
+/// `trace` and `id` tell them apart. Returns how many calls were new.
 pub fn Store.take_calls(mut s: Store, move calls: Vec<Fact>) -> Taken needs { std.sys.Fs } fails { kv.Error } {
     let batch = kv.WriteBatch.new()
     let fresh: Vec<Fact> = []
+    let tools: Vec<Fact> = []
     let repeated: u64 = 0
     let inside = Set.new<str>()
+    let better = Set.new<str>()
+    let n: u64 = 0
     for f in move calls {
-        if !inside.insert("${f.at}/${f.trace}/${f.id}") || s.db.contains(call_key(f).view_of())? {
+        let name = "${f.trace}/${f.id}"
+        if !inside.insert("${f.at}/$name") {
             repeated += 1
             continue
         }
+        if s.db.get(call_key(f).view_of())? is .Some(old) {
+            repeated += 1
+            // Stored by a version that didn't keep details: replaced by the one that has them.
+            let bare = if read_json<Fact>(old.view_of()) is .Some(x) { x.more.is_empty() } else { true }
+            if f.more.is_empty() || !bare { continue }
+            let _ = better.insert(name)
+        } else if f.tool.is_empty() { n += 1 }
         batch.put(call_key(f).view_of(), std.bytes.of_str(std.json.encode(f)).view_of())
-        fresh.push(f)
+        if f.tool.is_empty() { fresh.push(f.brief()) } else { tools.push(f) }
     }
-    if !fresh.is_empty() { s.db.write_batch(batch)? }
-    let n = fresh.len()
+    if fresh.is_empty() && tools.is_empty() { return Taken { new: 0, repeated } }
+    s.db.write_batch(batch)?
+    if !better.is_empty() { s.calls.all.retain { x => !better.contains("${x.trace}/${x.id}") } }
     s.calls.add_all(move fresh)
+    s.tools.add_all(move tools)
     Taken { new: n, repeated }
+}
+
+/// One call with its details, and everything the gateway did for the same question, itself included, by start.
+@derive(std.Json, Eq) pub struct Called { call: Fact, around: Vec<Fact> }
+
+pub fn Store.call(mut s: Store, id: str) -> Option<Called> needs { std.sys.Fs } fails { kv.Error } {
+    let i = s.calls.all.find_index({ x => x.id == id }) ?? return .None
+    let call = s.calls.all[i].clone()
+    if s.db.get(call_key(call).view_of())? is .Some(v) { if read_json<Fact>(v.view_of()) is .Some(x) { call = x } }
+    let around: Vec<Fact> = [call.brief()]
+    if !call.session.is_empty() {
+        for x in s.calls.all { if x.session == call.session && x.trace == call.trace && x.id != call.id && around.len() < 200 { around.push(x.clone()) } }
+        for x in s.tools.all { if x.session == call.session && x.trace == call.trace && around.len() < 200 { around.push(x.clone()) } }
+    }
+    around.sort_by({ a, b => a.at.cmp(b.at) })
+    .Some(Called { call, around })
 }
 
 /// The AI calls in `spans` that only pass on another one: an app's call to a gateway which made the real one.
@@ -311,6 +344,11 @@ pub fn Store.forget(mut s: Store, keep: u64, now: u64) -> u64 needs { std.sys.Fs
         calls.push(k.to_vec())
         calls.len() < 1000
     })?
+    let tools_upto = key("u", padded(now.saturating_sub(keep * SEC)))
+    let _ = s.db.scan_each_while(.Some(b"u/"), .Some(tools_upto.view_of()), { k, _v =>
+        calls.push(k.to_vec())
+        calls.len() < 2000
+    })?
     if old.is_empty() && calls.is_empty() { return 0 }
     let batch = kv.WriteBatch.new()
     for k in old {
@@ -324,6 +362,7 @@ pub fn Store.forget(mut s: Store, keep: u64, now: u64) -> u64 needs { std.sys.Fs
     s.db.write_batch(batch)?
     let from = now.saturating_sub(keep * SEC)
     if s.calls.since(from) > 0 { s.calls.all = s.calls.all.slice(s.calls.since(from), s.calls.all.len()) }
+    if s.tools.since(from) > 0 { s.tools.all = s.tools.all.slice(s.tools.since(from), s.tools.all.len()) }
     if s.requests.since(from) > 0 { s.requests.all = s.requests.all.slice(s.requests.since(from), s.requests.all.len()) }
     old.len()
 }

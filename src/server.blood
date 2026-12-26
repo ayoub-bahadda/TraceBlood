@@ -18,6 +18,7 @@ priv const DROP: u32 = 14
 priv const CALLS: u32 = 15
 priv const SOURCES: u32 = 16
 priv const BOARD_JS: u32 = 17
+priv const CALL: u32 = 18
 
 pub const MAX_BODY: u64 = 16777216
 /// A small body can unpack to a huge one.
@@ -40,6 +41,8 @@ priv const MAX_UNPACKED: u64 = 67108864
     spans: u64
     repeated: u64
     waiting: u64
+    /// AI calls that are held.
+    calls: u64
 }
 @derive(std.Json) pub struct Row { trace: str, service: str, name: str, at: u64, took: u64, failed: bool, spans: u64, error: str }
 @derive(std.Json) pub struct Step { id: str, parent: str, service: str, version: str, name: str, kind: str, peer: str, from: u64, took: u64, failed: bool, error: str, attrs: Vec<Attr> }
@@ -52,6 +55,7 @@ pub struct Wanted { service: str = "", only: str = "", limit: u64 = 100 }
 
 pub service Keeper {
     fn take_calls(move calls: Vec<Fact>) -> Taken fails { kv.Error }
+    fn call(id: str) -> Option<Called> fails { kv.Error }
     fn answer(source: str, ask: Ask) -> Answer
     fn records(source: str, ask: Ask, sort: str, limit: u64) -> Vec<Fact>
     fn sources() -> Vec<Source>
@@ -102,7 +106,7 @@ pub fn Store.state(s: Store, now: u64) -> State {
     State {
         now: now / 1000000, nodes, links, before: old.len(), per_minute: per_minute(new.len(), new, s.window.now + 3, now), was_per_minute: pace(old) * 60 / 1000
         open: if s.incident is .Some(i) { .Some(case_of(i)) } else { .None }
-        past: s.past.map({ i => case_of(i) }), spans: s.stored, repeated: s.repeated, waiting: s.live.len()
+        past: s.past.map({ i => case_of(i) }), spans: s.stored, repeated: s.repeated, waiting: s.live.len(), calls: s.calls.all.len()
     }
 }
 
@@ -169,6 +173,7 @@ priv fn boards_of(s: Store) -> Result<Vec<Dashboard>, kv.Error> needs { std.sys.
 priv fn save_in(mut s: Store, d: Dashboard) -> Result<(), kv.Error> needs { std.sys.Fs } { try s.save_dashboard(d) }
 priv fn drop_in(mut s: Store, id: str) -> Result<(), kv.Error> needs { std.sys.Fs } { try s.drop_dashboard(id) }
 priv fn whole_of(s: Store, id: str) -> Result<Option<Whole>, kv.Error> needs { std.sys.Fs } { try s.whole(id) }
+priv fn call_of(mut s: Store, id: str) -> Result<Option<Called>, kv.Error> needs { std.sys.Fs } { try s.call(id) }
 priv fn tick_all(mut s: Store, keep: u64, now: u64) -> Result<(), kv.Error> needs { std.sys.Fs } {
     try {
         s.tick(now)?
@@ -205,6 +210,10 @@ pub layer KeepOnDisk(dir: str, window: Window): Keeper needs { std.sys.Fs, std.s
     }
     fn take_calls(move calls: Vec<Fact>) -> Taken fails { kv.Error } {
         let r: Result<Taken, kv.Error> = std.sync.Shared.with_mutex(store, { mut s => take_calls_in(mut s, calls) })
+        r?
+    }
+    fn call(id: str) -> Option<Called> fails { kv.Error } {
+        let r: Result<Option<Called>, kv.Error> = std.sync.Shared.with_mutex(store, { mut s => call_of(mut s, id) })
         r?
     }
     fn answer(source: str, ask: Ask) -> Answer { std.sync.Shared.with_mutex(store, { mut s => if source == "requests" { s.requests.answer(ask) } else { s.calls.answer(ask) } }) }
@@ -256,14 +265,9 @@ priv fn ingest(req: http.Request) -> http.Response needs { Keeper } {
     let kind = req.header("Content-Type") ?? ""
     if !kind.starts_with("application/x-protobuf") { return say(415, "send OTLP as application/x-protobuf") }
     let packed = (req.header("Content-Encoding") ?? "") == "gzip"
-    let spans = try {
-        if packed {
-            let body = std.compress.gzip.decompress(req.body_bytes(), MAX_UNPACKED)?
-            read_request(otel.decode_export_trace_request(body.view_of())?)
-        } else {
-            read_request(otel.decode_export_trace_request(req.body_bytes())?)
-        }
-    } catch { _ => return say(400, "this is not an OTLP trace request") }
+    let unpacked: Vec<u8> = []
+    if packed { unpacked = try { std.compress.gzip.decompress(req.body_bytes(), MAX_UNPACKED)? } catch { e => return say(400, "the body can't be unpacked: $e") } }
+    let spans = try { read_request(otel.decode_export_trace_request(if packed { unpacked.view_of() } else { req.body_bytes() })?) } catch { e => return say(400, "this is not an OTLP trace request: $e") }
     try {
         let _ = Keeper.take(move spans)?
         // An empty ExportTraceServiceResponse: everything was accepted.
@@ -318,7 +322,7 @@ priv fn save(req: http.Request) -> http.Response needs { Keeper } {
 /// AI calls as JSON, for what doesn't speak OpenTelemetry.
 priv fn ingest_calls(req: http.Request) -> http.Response needs { Keeper } {
     let calls = match body_of<Vec<Fact>>(req) { .Ok(c) => c, .Err(why) => return say(400, why) }
-    if calls.any({ c => c.id.is_empty() || c.at == 0 || c.model.is_empty() }) { return say(400, "each call needs an id, a time and a model") }
+    if calls.any({ c => c.id.is_empty() || c.at == 0 || (c.model.is_empty() && c.tool.is_empty()) }) { return say(400, "each call needs an id, a time and a model") }
     try { http.Response.json(200, Keeper.take_calls(move calls)?) } catch { e => say(503, "can't store this now: $e").with_header("Retry-After", "2") }
 }
 
@@ -337,6 +341,7 @@ pub layer Web: http.App needs { Keeper } {
         b.add(.Get, "/api/records", RECORDS)?
         b.add(.Get, "/api/sources", SOURCES)?
         b.add(.Post, "/api/calls", CALLS)?
+        b.add(.Get, "/api/calls", CALL)?
         b.add(.Get, "/api/dashboards", BOARDS)?
         b.add(.Put, "/api/dashboards", SAVE)?
         b.add(.Delete, "/api/dashboards/{id}", DROP)?
@@ -369,6 +374,9 @@ pub layer Web: http.App needs { Keeper } {
             RECORDS => http.Response.json(200, Keeper.records(asked_for(req, "source"), ask_of(req), asked_for(req, "sort"), std.num.clamp<u64>(asked_number(req, "limit", 100), 1, 1000)))
             SOURCES => http.Response.json(200, Keeper.sources())
             CALLS => ingest_calls(req)
+            CALL => try {
+                if Keeper.call(asked_for(req, "id"))? is .Some(c) { http.Response.json(200, c) } else { say(404, "no such call") }
+            } catch { e => say(500, "can't read it: $e") }
             BOARDS => try { http.Response.json(200, Keeper.boards()?) } catch { e => say(500, "can't read it: $e") }
             SAVE => save(req)
             DROP => try {
