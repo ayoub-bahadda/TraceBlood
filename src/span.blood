@@ -27,6 +27,8 @@ namespace traceblood
     /// `db`, `ai`, `queue` or `http`.
     peer_kind: str = ""
     attrs: Vec<Attr> = []
+    /// The call to a model this span reports, if it does.
+    ai: Option<Fact> = .None
 }
 
 priv const MAX_ATTRS: u64 = 64
@@ -55,21 +57,26 @@ priv fn text(v: otel.AttrValue) -> str {
 /// The first of `keys` that `attrs` has, or `""`. Conventions rename attributes, so callers list the
 /// current name first and older ones after it.
 priv fn pick(attrs: Vec<otel.Attribute>, keys: [str]) -> str {
-    for k in keys { for a in attrs { if a.key == k { return text(a.value) } } }
+    for k in keys { for a in attrs { if a.key == k && text(a.value) != "" { return text(a.value) } } }
     ""
 }
 
-/// What people wrote to a model and what it answered. Never stored.
-priv const CONTENT: [str; 9] = [
+/// What people wrote to a model and what it answered, or what may contain it. Never stored.
+priv const CONTENT: [str; 15] = [
     "gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions", "gen_ai.prompt", "gen_ai.completion",
-    "gen_ai.tool.call.arguments", "gen_ai.tool.call.result", "gen_ai.request.messages", "gen_ai.response.content",
+    "gen_ai.tool.call.arguments", "gen_ai.tool.call.result", "gen_ai.tool.definitions", "gen_ai.request.messages", "gen_ai.response.content",
+    // LiteLLM's: the provider's raw request and answer, and the caller's headers.
+    "llm.", "hidden_params", "metadata.requester_", "metadata.mcp_tool_call_metadata", "metadata.prompt_management_metadata",
 ]
 priv const SECRET: [str; 7] = ["authorization", "cookie", "password", "passwd", "secret", "api_key", "api-key"]
 
 /// `value` as it may be stored under `key`; `.None` to leave the attribute out.
 pub fn redact(key: str, value: str) -> Option<str> {
+    if key == "llm.is_streaming" || key == "llm.request.type" { return .Some(value.clone()) }
     for c in CONTENT { if key.starts_with(c) { return .None } }
-    if key == "url.query" { return .None }
+    if key == "url.query" || value.is_empty() { return .None }
+    // LiteLLM describes the caller's key this way. Its name and limits are fine; what identifies it isn't.
+    if key.starts_with("metadata.user_api_key_") { return if key.contains("hash") || key.contains("auth") { .None } else { .Some(value.clone()) } }
     for s in SECRET { if key.contains(s) { return .Some("[removed]") } }
     if key == "url.full" || key == "http.url" || key == "http.target" {
         // Query strings carry tokens and personal data.
@@ -117,6 +124,9 @@ priv fn reason(s: otel.SpanData, code: u64) -> str {
     for e in s.events {
         if e.name != "exception" { continue }
         let kind = pick(e.attributes, ["exception.type"])
+        // Its own name says it; where in the code it lives doesn't help here.
+        let own = try { kind.rfind(".")? + 1 } catch { std.NotFound { .. } => 0u64 }
+        kind = kind[own..kind.len()].clone()
         let say = pick(e.attributes, ["exception.message"])
         return clip(if say.is_empty() { kind } else if kind.is_empty() { say } else { "$kind: $say" }, 300)
     }
@@ -145,13 +155,24 @@ pub fn read_request(req: otel.ExportTraceRequest) -> Vec<Span> {
                     if attrs.len() == MAX_ATTRS { break }
                     if redact(a.key, text(a.value)) is .Some(v) { attrs.push(Attr { k: a.key.clone(), v }) }
                 }
-                out.push(Span {
+                let span = Span {
                     trace: s.context.trace_id.to_hex(), id: s.context.span_id.to_hex()
                     parent: if s.parent_span_id.is_valid() { s.parent_span_id.to_hex() } else { "" }
                     service: service.clone(), version: version.clone(), name: clip(s.name, 200), kind
                     start: s.start_time_unix_nano, dur: s.end_time_unix_nano.saturating_sub(s.start_time_unix_nano)
                     failed, error: if failed { reason(s, code) } else { "" }, code, peer, peer_kind, attrs
-                })
+                }
+                span.ai = ai_call(span, { keys => pick(s.attributes, keys) })
+                // LiteLLM reports its call to a model as inner work. For the map it is a call like any other. When it
+                // refuses one itself, over a budget for example, no provider was asked and there is no such span.
+                if span.ai is .Some(call) {
+                    if span.kind == "internal" && span.name == "litellm_request" && !call.provider.is_empty() {
+                        span.kind = "client"
+                        span.peer = call.provider.clone()
+                        span.peer_kind = "ai"
+                    }
+                }
+                out.push(span)
             }
         }
     }

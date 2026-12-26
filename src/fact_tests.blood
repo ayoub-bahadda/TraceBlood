@@ -1,0 +1,180 @@
+namespace traceblood
+
+priv const M: u64 = 60000000000
+
+priv fn call(i: u64, at: u64, model: str, user: str) -> Fact {
+    Fact { trace: "t$i", id: "$i", at: T0 + at, took: (i + 1) * 1000000, service: "litellm", model: model.clone(), user: user.clone(), input: 100, output: 10, cost: 2000000, priced: true }
+}
+
+priv fn some_calls() -> Facts {
+    let f = Facts {}
+    // Out of order, as they really arrive.
+    for i in [3u64, 0, 1, 2, 5, 4] { f.add(call(i, i * M, if i % 2 == 0 { "sonnet" } else { "mini" }, if i < 5 { "ann" } else { "" })) }
+    f
+}
+
+priv fn asking(measure: str, by: str) -> Ask { Ask { measure: measure.clone(), by: by.clone(), from: T0, to: T0 + 6 * M, step: 2 * M } }
+
+test "calls are counted per step and per group" {
+    let a = some_calls().answer(asking("count", "model"))
+    assert a.total == .Some(6) && a.count == 6 && a.groups == 2 && a.unpriced == 0
+    // Equal totals go by name.
+    assert a.lines == [
+        Line { name: "mini", total: .Some(3), values: [.Some(1), .Some(1), .Some(1)] }
+        Line { name: "sonnet", total: .Some(3), values: [.Some(1), .Some(1), .Some(1)] }
+    ]
+    let who = some_calls().answer(asking("cost", "user"))
+    assert who.total == .Some(12000000) && who.lines[0].name == "ann" && who.lines[0].total == .Some(10000000) && who.lines[1].name == "not set"
+}
+
+test "a filter, the time before, and steps without calls" {
+    let ask = Ask { from: T0 + 3 * M, to: T0 + 6 * M, step: M, filters: [Attr { k: "model", v: "mini" }], ..asking("tokens", "") }
+    let a = some_calls().answer(ask)
+    // Calls 3 and 5 now, call 1 in the three minutes before.
+    assert a.total == .Some(220) && a.was == .Some(110) && a.lines[0].values == [.Some(110), .Some(0), .Some(110)]
+    let quiet = some_calls().answer(Ask { measure: "p95", ..ask.clone() })
+    assert quiet.lines[0].values == [.Some(4000), .None, .Some(6000)] && quiet.total == .Some(6000)
+    assert some_calls().answer(Ask { from: T0 + 60 * M, to: T0 + 70 * M, ..ask.clone() }).total == .Some(0)
+    assert some_calls().answer(Ask { to: ask.from, ..ask.clone() }).lines.is_empty()
+}
+
+test "percentiles are ones that really happened" {
+    let f = Facts {}
+    for i in 0..100u64 { f.add(call(i, i, "m", "u")) }
+    let ask = Ask { measure: "p50", from: T0, to: T0 + M, step: M }
+    assert f.answer(ask).total == .Some(50000) && f.answer(Ask { measure: "p95", ..ask.clone() }).total == .Some(95000)
+}
+
+test "small groups are added up, not dropped" {
+    let f = Facts {}
+    for i in 0..12u64 { for k in 0..i + 1 { f.add(call(i * 100 + k, i * 100 + k, "m$i", "u")) } }
+    let a = f.answer(Ask { by: "model", from: T0, to: T0 + M, step: M, lines: 3 })
+    assert a.groups == 12 && a.lines.len() == 4 && a.lines[0].name == "m11" && a.lines[3].name == "other"
+    let sum: u64 = 0
+    for l in a.lines { sum += l.total ?? 0 }
+    assert sum == 78 && a.total == .Some(78) && a.lines[3].values == [.Some(78 - 12 - 11 - 10)]
+}
+
+test "failures as a share, and a call without a price" {
+    let f = Facts {}
+    f.add(call(1, 1, "m", "u"))
+    f.add(Fact { failed: true, error: "429", ..call(2, 2, "m", "u") })
+    f.add(Fact { priced: false, cost: 0, ..call(3, 3, "m", "u") })
+    let a = f.answer(Ask { measure: "failed_share", from: T0, to: T0 + M, step: M })
+    assert a.total == .Some(3333) && a.unpriced == 1
+}
+
+test "the newest are kept when there are too many" {
+    let f = Facts { most: 10 }
+    for i in 0..100u64 { f.add(call(i, i, "m", "u")) }
+    assert f.all.len() >= 10 && f.all.len() <= 11 && f.all[f.all.len() - 1].id == "99"
+}
+
+priv fn attrs_of(extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("gen_ai.operation.name", "acompletion"), ("gen_ai.request.model", "claude-sonnet-4-5"), ("gen_ai.system", "anthropic")
+        ("gen_ai.usage.input_tokens", "11"), ("gen_ai.usage.output_tokens", "5"), ("gen_ai.cost.total_cost", "0.00010800000000000001"), ("litellm.cache_hit", "false")
+        ("metadata.user_api_key_alias", "retool-app"), ("metadata.user_api_key_team_alias", "data"), ("metadata.user_api_key_user_id", "ayoub"), ("metadata.user_api_key_max_budget", "5")
+    ]
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+priv fn read_call(attrs: Vec<(str, str)>) -> Option<Fact> {
+    ai_call(Span { trace: "t", id: "s", service: "litellm" }, { keys =>
+        let found = ""
+        for k in keys { if found.is_empty() { for a in attrs { if a.0 == k { found = a.1.clone() } } } }
+        found
+    })
+}
+
+test "what LiteLLM reports is read" {
+    let .Some(f) = read_call(attrs_of([])) else { return assert false }
+    assert f.model == "claude-sonnet-4-5" && f.provider == "anthropic" && f.input == 11 && f.output == 5 && f.cost == 108000 && f.priced
+    assert f.user == "ayoub" && f.team == "data" && f.key == "retool-app" && f.budget == 5000000000
+    // The person using the app says more than the owner of its key.
+    let .Some(g) = read_call(attrs_of([("llm.user", "mehdi")])) else { return assert false }
+    assert g.user == "mehdi"
+}
+
+test "a price of zero for a real call is unknown, and agents are not calls" {
+    let free = attrs_of([]).map({ a => if a.0 == "gen_ai.cost.total_cost" { (a.0.clone(), "0.0") } else { a.clone() } })
+    let .Some(f) = read_call(free) else { return assert false }
+    assert !f.priced && f.cost == 0
+    let agent = attrs_of([]).map({ a => if a.0 == "gen_ai.operation.name" { (a.0.clone(), "invoke_agent") } else { a.clone() } })
+    assert read_call(agent).is_none()
+    assert nanos("-1") == 0 && nanos("nan") == 0 && nanos("inf") == 0 && nanos("x") == 0 && nanos("1.5") == 1500000000
+}
+
+test "no text people wrote, no answer and no key is stored" {
+    for k in ["gen_ai.input.messages", "gen_ai.output.messages", "llm.openai.stringified_raw_response", "llm.anthropic.messages", "llm.user", "hidden_params", "metadata.requester_metadata", "metadata.requester_custom_headers", "metadata.user_api_key_hash", "metadata.user_api_key_auth_metadata"] {
+        assert redact(k, "secret").is_none()
+    }
+    assert redact("metadata.user_api_key_team_alias", "data") == .Some("data") && redact("x_api_key", "sk-1") == .Some("[removed]")
+}
+
+priv fn ai_fact(id: str) -> Fact { Fact { trace: "t", id: id.clone(), at: T0, model: "m" } }
+
+test "a call through a gateway counts once" {
+    let app = Span { trace: "t", id: "1", service: "app", ai: .Some(ai_fact("1")) }
+    let http = Span { trace: "t", id: "2", parent: "1", service: "app" }
+    let gate = Span { trace: "t", id: "3", parent: "2", service: "litellm", ai: .Some(ai_fact("3")) }
+    let retry = Span { trace: "t", id: "4", parent: "2", service: "litellm", ai: .Some(ai_fact("4")) }
+    let out = passed_on([gate, app, http, retry])
+    // Two real attempts, one wrapper around them.
+    assert out.len() == 1 && out[0].id == "1"
+}
+
+test "calls, requests and dashboards survive a restart, and old ones go" {
+    provide { std.sys.MemFs } {
+        let now = T0 + 100 * M
+        let d = Dashboard { id: "mine", name: "Mine", panels: [Panel { title: "cost", measure: "cost" }] }
+        {
+            let s = Store.open("/data", Window {}, now)?
+            defer Store.close(move s)
+            assert s.take_calls([call(1, 1, "m", "u"), call(2, 99 * M, "m", "u")])?.new == 2
+            assert s.take_calls([call(1, 1, "m", "u"), call(3, 98 * M, "m", "u"), call(3, 98 * M, "m", "u")])? == Taken { new: 1, repeated: 2 }
+            let _ = s.take(request(1, 0, Shop {}), now)?
+            s.tick(now + 3000000000)?
+            assert s.requests.all.len() == 1
+            s.save_dashboard(d)?
+        }
+        let t = Store.open("/data", Window {}, now)?
+        defer Store.close(move t)
+        assert t.calls.all.len() == 3 && t.requests.all.len() == 1 && t.dashboards()? == [d]
+        let _ = t.forget(3000, now)?
+        assert t.calls.all.len() == 2 && t.requests.all.is_empty()
+        t.drop_dashboard("mine")?
+        assert t.dashboards()?.is_empty()
+    }
+}
+
+test "a dashboard that makes no sense is refused" {
+    let ok = Dashboard { id: "my-board", name: "x", panels: [Panel {}] }
+    assert ok.wrong() == ""
+    assert Dashboard { id: "../x", ..ok.clone() }.wrong() != "" && Dashboard { name: "", ..ok.clone() }.wrong() != ""
+    assert Dashboard { panels: [Panel { measure: "magic" }], ..ok.clone() }.wrong() != "" && Dashboard { panels: [Panel { w: 13 }], ..ok.clone() }.wrong() != "" && Dashboard { panels: [Panel { by: "password" }], ..ok.clone() }.wrong() != ""
+}
+
+test "a line of LiteLLM's log is read, with nothing or little in it too" {
+    let text = r#"{"data":[{"request_id":"chatcmpl-1","call_type":"acompletion","spend":0.003024,"total_tokens":796,"prompt_tokens":239,"completion_tokens":557,"startTime":"2026-12-25T18:29:29.007+00:00","endTime":"2026-12-25T18:29:29.493+00:00","model":"anthropic/claude-haiku-4-5","custom_llm_provider":"anthropic","user":"ayoub","end_user":"mehdi","messages":[{"content":"SECRET"}],"metadata":{"status":null,"user_api_key_alias":"retool-app","user_api_key_team_alias":"data","error_information":null}},{"request_id":"2","startTime":"2026-12-25T18:29:30Z","model":"m","status":"failure","spend":0,"metadata":{"error_information":{"error_code":"429","error_class":"RateLimitError","error_message":"slow down"}}},{"request_id":"3","startTime":""},{"request_id":"4","startTime":"2026-12-25T18:29:30Z","model":"MCP: list_tools","call_type":"list_mcp_tools"}],"total":3,"page":1,"page_size":100,"total_pages":1}"#
+    let page = std.json.decode<LogPage>(text)?
+    let .Some(f) = page.data[0].call("prod") else { return assert false }
+    assert f.model == "claude-haiku-4-5" && f.provider == "anthropic" && f.user == "mehdi" && f.team == "data" && f.key == "retool-app"
+    assert f.cost == 3024000 && f.priced && f.input == 239 && f.output == 557 && f.took == 486000000 && f.at == 1798223369007000000 && f.service == "prod" && !f.failed
+    let .Some(g) = page.data[1].call("prod") else { return assert false }
+    assert g.failed && g.error == "RateLimitError: slow down" && g.took == 0
+    assert page.data[2].call("prod").is_none() && page.data[3].call("prod").is_none() && log_time(1798223369007000000) == "2026-12-25%2018:29:29"
+}
+
+test "a key is only sent encrypted, or to this computer" {
+    for ok in ["https://gate.example.com", "http://127.0.0.1:4666", "http://localhost:4000"] { assert safe_gate(ok) }
+    for no in ["", "http://gate.example.com", "http://localhost.evil.com", "http://127.0.0.1@evil.com", "ftp://x", "gate.example.com"] { assert !safe_gate(no) }
+}
+
+test "the past is fetched once, in pieces without gaps" {
+    let parts = parts_of(T0, 7)
+    assert parts.len() == 28 && parts[0].0 == T0 - 7 * 86400 * 1000000000 && parts[27].1 == T0
+    for i in 1..parts.len() { assert parts[i].0 == parts[i - 1].1 }
+    assert parts_of(T0, 0).is_empty()
+}

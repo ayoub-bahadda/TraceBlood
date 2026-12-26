@@ -90,6 +90,6 @@ test "old traces are forgotten completely, new ones stay" {
         assert s.forget(60, T0 + 65 * S)? == 15
         let left: u64 = 0
         let _ = s.db.scan_prefix_each(b"", { _k, _v => left += 1 })?
-        assert left == 15 * (8 + 2)
+        assert left == 15 * (8 + 3)
     }
 }

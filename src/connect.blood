@@ -1,0 +1,157 @@
+/// `traceblood connect`: asks a LiteLLM that can't reach this computer for its calls, and hands them on.
+namespace traceblood
+
+@derive(std.Json) pub struct LogProblem { error_code: Option<std.json.Value> = .None, error_class: Option<str> = .None, error_message: Option<str> = .None }
+@derive(std.Json) pub struct LogMeta {
+    status: Option<str> = .None
+    user_api_key_alias: Option<str> = .None
+    user_api_key_team_alias: Option<str> = .None
+    user_api_key_team_id: Option<str> = .None
+    user_api_key_user_id: Option<str> = .None
+    user_api_key_user_email: Option<str> = .None
+    error_information: Option<LogProblem> = .None
+}
+/// One line of LiteLLM's spend logs. What isn't listed here, prompts included, is never looked at.
+@derive(std.Json) pub struct LogLine {
+    request_id: str = ""
+    call_type: Option<str> = .None
+    spend: Option<f64> = .None
+    prompt_tokens: Option<u64> = .None
+    completion_tokens: Option<u64> = .None
+    startTime: str = ""
+    endTime: Option<str> = .None
+    model: Option<str> = .None
+    model_group: Option<str> = .None
+    custom_llm_provider: Option<str> = .None
+    user: Option<str> = .None
+    end_user: Option<str> = .None
+    status: Option<str> = .None
+    cache_hit: Option<str> = .None
+    metadata: Option<LogMeta> = .None
+}
+@derive(std.Json) pub struct LogPage { data: Vec<LogLine> = [] }
+
+/// The first that says something.
+priv fn first_of(all: Vec<Option<str>>) -> str {
+    for x in all { if x is .Some(v) { if !v.is_empty() { return v.clone() } } }
+    ""
+}
+
+priv fn time_ns(s: str) -> u64 {
+    let t = std.time.parse_rfc3339(s) ?? return 0
+    std.num.max<i64>(t.ns, 0).to_u64()
+}
+
+/// The call a line describes. `.None` for what isn't a call to a model.
+pub fn LogLine.call(l: LogLine, from: str) -> Option<Fact> {
+    let at = time_ns(l.startTime)
+    let model = first_of([l.model.clone(), l.model_group.clone()])
+    if at == 0 || model.is_empty() || l.request_id.is_empty() { return .None }
+    // Tools that LiteLLM runs are in the same log. They are not calls to a model.
+    if first_of([l.call_type.clone()]).contains("mcp") || model.starts_with("MCP: ") { return .None }
+    let own = try { model.find("/")? + 1 } catch { std.NotFound { .. } => 0u64 }
+    let m = l.metadata ?? LogMeta {}
+    let failed = first_of([l.status.clone(), m.status.clone()]) == "failure"
+    let wrong = m.error_information ?? LogProblem {}
+    let input = l.prompt_tokens ?? 0
+    let output = l.completion_tokens ?? 0
+    let cost = nanos("${l.spend ?? 0.0}")
+    let hit = first_of([l.cache_hit.clone()]) == "True"
+    .Some(Fact {
+        // Not the id of a trace, and marked so nobody looks for one.
+        trace: "litellm:$from", id: clip(l.request_id, 200), at, took: time_ns(l.endTime ?? "").saturating_sub(at), failed
+        error: if failed { tidy("${first_of([wrong.error_class.clone()])}: ${first_of([wrong.error_message.clone()])}") } else { "" }
+        service: from.clone(), name: first_of([l.call_type.clone()]), model: model[own..model.len()].clone(), provider: first_of([l.custom_llm_provider.clone()])
+        user: first_of([l.end_user.clone(), m.user_api_key_user_email.clone(), l.user.clone(), m.user_api_key_user_id.clone()])
+        team: first_of([m.user_api_key_team_alias.clone(), m.user_api_key_team_id.clone()]), key: first_of([m.user_api_key_alias.clone()])
+        input, output, cost, hit, priced: cost > 0 || hit || input + output == 0
+    })
+}
+
+/// `2026-12-25 18:29:29`, as LiteLLM wants it, for use in an address.
+pub fn log_time(ns: u64) -> str {
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns: ns.to_i64() })
+    "${t[0..10]}%20${t[11..19]}"
+}
+
+/// Why asking didn't work, in words that help.
+priv fn explain(status: u16) -> str {
+    match status {
+        401 | 403 => "LiteLLM refused the key (HTTP $status). It must be allowed to see spend logs"
+        404 => "there is no spend log at this address (HTTP 404). Is it a LiteLLM with a database?"
+        _ => "LiteLLM answered HTTP $status"
+    }
+}
+
+priv struct Trouble { say: str }
+
+/// Fetches everything that started from `from` to `to`, a page at a time, and stores it. Returns how many were new.
+priv fn fetch_calls(gate: str, name: str, secret: str, to_url: str, from: u64, to: u64) -> u64 needs { http.Client } fails { Trouble } {
+    let page: u64 = 1
+    let new: u64 = 0
+    while true {
+        let url = "$gate/spend/logs/v2?start_date=${log_time(from)}&end_date=${log_time(to)}&page=$page&page_size=100&sort_by=startTime&sort_order=asc"
+        let req = try { http.ClientRequest.get(url).with_bearer(secret)?.with_max_response_bytes(67108864) } catch { _ => fail Trouble { say: "LITELLM_KEY can't be used as a key" } }
+        let got = try { http.Client.execute(req)? } catch {
+            e => fail Trouble { say: "can't reach $gate: $e" }
+        }
+        if got.status != 200 { fail Trouble { say: explain(got.status) } }
+        let logs = try { std.json.decode<LogPage>(std.bytes.to_str(got.body)?)? } catch { _ => fail Trouble { say: "LiteLLM's answer is not a spend log" } }
+        let calls: Vec<Fact> = []
+        for l in logs.data { if l.call(name) is .Some(f) { calls.push(f) } }
+        if !calls.is_empty() {
+            let put = try { http.Client.execute(http.ClientRequest.post("$to_url/api/calls").with_json(calls))? } catch { e => fail Trouble { say: "can't reach TraceBlood at $to_url: $e" } }
+            if put.status != 200 { fail Trouble { say: "TraceBlood did not take the calls (HTTP ${put.status})" } }
+            new += (std.json.decode<Taken>(std.bytes.to_str(put.body) ?? "") ?? Taken { new: 0, repeated: 0 }).new
+        }
+        // The number of pages it reports stops being true for long logs.
+        if logs.data.len() < 100 { return new }
+        page += 1
+    }
+    new
+}
+
+priv const SECOND: u64 = 1000000000
+
+/// A key must not travel unencrypted, except to this computer.
+pub fn safe_gate(gate: str) -> bool {
+    if gate.starts_with("https://") { return true }
+    let host = host_of(gate)
+    let name = host[0..host.find(":") ?? host.len()].clone()
+    gate.starts_with("http://") && (name == "127.0.0.1" || name == "localhost")
+}
+
+/// The last `days` before `now` in pieces of at most six hours, oldest first.
+pub fn parts_of(now: u64, days: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = now.saturating_sub(days * 86400 * SECOND)
+    while at < now {
+        let upto = std.num.min<u64>(at + 6 * 3600 * SECOND, now)
+        out.push((at, upto))
+        at = upto
+    }
+    out
+}
+
+/// Fetches the last `days`, then keeps up. Returns only if that can't work.
+pub fn keep_up(gate: str, name: str, secret: str, to_url: str, days: u64) -> str needs { std.sys.Host } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        // The past, six hours at a time.
+        let sum: u64 = 0
+        for part in parts_of(unix_now(), days) { try { sum += fetch_calls(gate, name, secret, to_url, part.0, part.1)? } catch { Trouble { say } => return say } }
+        std.sys.Stdio.eprintln("traceblood: fetched $sum calls of the last $days days. new ones follow. stop with Ctrl-C")
+        let last = ""
+        while true {
+            std.sys.Clock.sleep(std.time.Duration { ns: 10000000000 })
+            let now = unix_now()
+            // LiteLLM writes its log late, and by start time. What is already here is recognized.
+            let said = try {
+                let _ = fetch_calls(gate, name, secret, to_url, now.saturating_sub(900 * SECOND), now)?
+                ""
+            } catch { Trouble { say } => say }
+            if said != last { std.sys.Stdio.eprintln(if said.is_empty() { "traceblood: connected again" } else { "traceblood: $said. trying again" }) }
+            last = said
+        }
+    }
+    ""
+}

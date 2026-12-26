@@ -64,7 +64,8 @@ const wake = animate(map, (t) => {
     const cause = f?.cause === n
     return [...at(n), size(n) * k * (1 + (heart(n) ? .05 : .03) * thump(u)) + ease('r' + n, cause ? 5 * k : 0), ease('h' + n, cause || hurt(n) ? 1 : 0), ease('c' + n, cause && f.ill === 'clot' ? 1 : 0)]
   })
-  const vessels = state.links.filter((l) => l.from !== l.to).map((l) => {
+  // While another page is shown, what is new has no place yet.
+  const vessels = state.links.filter((l) => l.from !== l.to && spots[l.from] && spots[l.to]).map((l) => {
     const bad = hurt(l.from) && hurt(l.to), last = bad && l.to === f.cause
     return { ...l, bad, last, pts: o.path(at(l.from), at(l.to), [.5, 0, 0]), heat: ease('v' + l.from + l.to, bad ? 1 : 0), r: [(heart(l.from) ? 11 : 7) * k, ease('e' + l.from + l.to, last && f.ill === 'clot' ? 10 : 5) * k], soft: (heart(l.from) ? 24 : 12) * k + 2 }
   })
@@ -205,11 +206,13 @@ const oops = (e) => $('page').replaceChildren(el('h1', {}, 'that did not work.')
 async function route() {
   const [, page = '', arg = ''] = location.hash.split('/'), here = page === ''
   $('now').hidden = !here; $('page').hidden = here
-  for (const a of $('nav').children) a.toggleAttribute('aria-current', (a.getAttribute('href') === '#/') === here)
+  for (const a of $('nav').children) a.toggleAttribute('aria-current', a.getAttribute('href') === '#/' + (page === 'request' ? 'requests' : page))
+  document.body.classList.remove('with-editor')
   scrollTo(0, 0)
   if (here) { if (state) show(); wake(); return }
   $('page').replaceChildren(el('p', { className: 'soft' }, 'looking…'))
-  await (page === 'request' ? request(decodeURIComponent(arg)) : requests(decodeURIComponent(arg))).catch?.(oops)
+  const open = { request, boards: dashboards, connect }[page] ?? requests
+  await open(decodeURIComponent(arg)).catch(oops)
 }
 addEventListener('hashchange', route)
 
@@ -218,6 +221,7 @@ async function beat() {
     try { state = await ask('/api/state'); lost = false } catch { lost = true }
     if (state) { if (!$('now').hidden) show(); else $('pulse').textContent = lost ? 'the server is not answering' : `${some(state.per_minute, 'request')} a minute` }
     else $('pulse').replaceChildren(el('span', { className: 'hot' }, 'the server is not answering'))
+    if (!lost) { keepFresh(); sources().catch(() => {}) }
   }
   setTimeout(beat, 2000)
 }

@@ -49,11 +49,11 @@ priv fn add_edge(mut edges: Vec<Edge>, from: str, to: str, failed: bool) {
     if failed { edges[i].failed += 1 }
 }
 
-/// How much of `s` its children cover. Children may overlap or outlive it.
-priv fn covered(s: Span, spans: Vec<Span>, kids: Vec<u64>) -> u64 {
+/// How much of `s` the spans in `others` cover, each moment counted once. They may overlap or outlive it.
+priv fn covered(s: Span, spans: Vec<Span>, others: Vec<u64>) -> u64 {
     let ranges: Vec<(u64, u64)> = []
     let end = s.start + s.dur
-    for k in kids {
+    for k in others {
         let from = std.num.max<u64>(spans[k].start, s.start)
         let to = std.num.min<u64>(spans[k].start + spans[k].dur, end)
         if to > from { ranges.push((from, to)) }
@@ -75,6 +75,23 @@ priv fn calls_out(s: Span) -> bool { s.kind == "client" || s.kind == "producer" 
 /// A framework's own step for sending an answer. It fails whenever the answer is an error, wherever that
 /// came from, so it says nothing about where the failure began.
 priv fn echoes(s: Span) -> bool { s.kind == "internal" && s.error.starts_with("HTTP ") }
+
+/// What was asked for. An AI gateway answers every model at one address, and models differ too much to be
+/// compared with each other, so there the model is part of the name.
+priv fn asked_name(root: Span, spans: Vec<Span>) -> str {
+    let gateway = false
+    for path in ["/completions", "/messages", "/responses", "/embeddings", ":generateContent", ":streamGenerateContent"] { if root.name.contains(path) { gateway = true } }
+    if !gateway { return root.name.clone() }
+    let model = ""
+    for s in spans {
+        let call = s.ai ?? continue
+        if s.service != root.service || call.model == model { continue }
+        // It tried several: no longer a question about one.
+        if !model.is_empty() { return root.name.clone() }
+        model = call.model.clone()
+    }
+    if model.is_empty() { root.name.clone() } else { "${root.name} $model" }
+}
 
 /// Sums up `spans`, all of one trace. `.None` until its first span has arrived.
 ///
@@ -116,32 +133,53 @@ pub fn sum_up(all: Vec<Span>, mut book: Map<str, str>) -> Option<Sum> {
         other.push(who)
     }
 
+    // Each span belongs to a visit: the time a service was busy with one call to it. Inside a visit, the
+    // outermost call to somebody else counts; a library's call may contain another one's, such as an AI
+    // client on top of an HTTP client, and the outer one says more.
+    let visit: Vec<u64> = []
+    let within: Vec<u64> = []
+    // What the visit or call `i` waited for.
+    let waits: Vec<Vec<u64>> = []
+    for _ in 0..spans.len() { waits.push([]) }
+    for i in 0..spans.len() {
+        let top = i
+        let outer = i
+        let hops: u64 = 0
+        while hops < spans.len() {
+            let .Some(p) = at.lookup(spans[top].parent) else { break }
+            if spans[p].service != spans[i].service || (calls_out(spans[p]) && spans[top].kind == "server") { break }
+            top = p
+            if !other[p].is_empty() { outer = p }
+            hops += 1
+        }
+        visit.push(top)
+        within.push(outer)
+    }
+    for i in 0..spans.len() {
+        if within[i] == i && visit[i] != i && !other[i].is_empty() { waits[visit[i]].push(i) }
+        if visit[i] != i { continue }
+        let .Some(p) = at.lookup(spans[i].parent) else { continue }
+        waits[if other[within[p]].is_empty() { visit[p] } else { within[p] }].push(i)
+    }
+
     let r = spans[root]
-    let out = Sum { trace: r.trace.clone(), service: r.service.clone(), name: r.name.clone(), start: r.start, dur: r.dur, failed: r.failed, spans: spans.len() }
+    // To the web, an answer like 429 is the caller's problem and the server is fine. But whoever asked an AI
+    // gateway got no answer.
+    let unanswered = r.code >= 400 && spans.any({ s => s.failed && s.ai.is_some() })
+    let out = Sum { trace: r.trace.clone(), service: r.service.clone(), name: asked_name(r, spans), start: r.start, dur: r.dur, failed: r.failed || unanswered, spans: spans.len() }
     for i in 0..spans.len() {
         let s = spans[i]
-        let own = s.dur - covered(s, spans, kids[i])
         if !s.version.is_empty() && !out.versions.any({ v => v.service == s.service && v.version == s.version }) {
             out.versions.push(Running { service: s.service.clone(), version: s.version.clone() })
         }
-        // A library's call may contain another one's, such as an AI client on top of an HTTP client.
-        // The outer one says more, so what is inside counts as its time.
-        let within = i
-        let up = at.lookup(s.parent)
-        let hops: u64 = 0
-        while up is .Some(p) {
-            if spans[p].service != s.service || spans[p].kind == "server" || hops == 64 { break }
-            if calls_out(spans[p]) && !other[p].is_empty() { within = p }
-            up = at.lookup(spans[p].parent)
-            hops += 1
-        }
-        let node = if within != i { other[within].clone() } else if !other[i].is_empty() { other[i].clone() } else { s.service.clone() }
-        let outside = node != s.service && (within != i || !other[i].is_empty())
+        let node = if within[i] != i { other[within[i]].clone() } else if !other[i].is_empty() { other[i].clone() } else { s.service.clone() }
+        let outside = node != s.service && (within[i] != i || !other[i].is_empty())
         let seen = kids[i].any({ k => spans[k].kind == "server" || spans[k].kind == "consumer" })
-        let kind = if !outside || seen || book.lookup(spans[within].peer).is_some() { "service" } else { spans[within].peer_kind.clone() }
+        let kind = if !outside || seen || book.lookup(spans[within[i]].peer).is_some() { "service" } else { spans[within[i]].peer_kind.clone() }
         let p = part_at(mut out.parts, node, kind)
-        out.parts[p].own += own
-        if within == i && outside {
+        // Every moment is counted once, however many spans tell about it.
+        if (within[i] == i && outside) || (visit[i] == i && !outside) { out.parts[p].own += s.dur - covered(s, spans, waits[i]) }
+        if within[i] == i && outside {
             add_edge(mut out.edges, s.service, node, s.failed)
             // The other side counts its own calls when it reports them.
             if !seen {

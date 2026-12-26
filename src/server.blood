@@ -10,6 +10,14 @@ priv const APP_JS: u32 = 6
 priv const ORGAN_JS: u32 = 7
 priv const STYLE: u32 = 8
 priv const MARK: u32 = 9
+priv const QUERY: u32 = 10
+priv const RECORDS: u32 = 11
+priv const BOARDS: u32 = 12
+priv const SAVE: u32 = 13
+priv const DROP: u32 = 14
+priv const CALLS: u32 = 15
+priv const SOURCES: u32 = 16
+priv const BOARD_JS: u32 = 17
 
 pub const MAX_BODY: u64 = 16777216
 /// A small body can unpack to a huge one.
@@ -39,7 +47,17 @@ priv const MAX_UNPACKED: u64 = 67108864
 
 pub struct Wanted { service: str = "", only: str = "", limit: u64 = 100 }
 
+/// Something that sends data, and when it last did, in milliseconds.
+@derive(std.Json) pub struct Source { service: str, requests: u64, calls: u64, last: u64 }
+
 pub service Keeper {
+    fn take_calls(move calls: Vec<Fact>) -> Taken fails { kv.Error }
+    fn answer(source: str, ask: Ask) -> Answer
+    fn records(source: str, ask: Ask, sort: str, limit: u64) -> Vec<Fact>
+    fn sources() -> Vec<Source>
+    fn boards() -> Vec<Dashboard> fails { kv.Error }
+    fn save_board(d: Dashboard) fails { kv.Error }
+    fn drop_board(id: str) fails { kv.Error }
     fn take(move spans: Vec<Span>) -> Taken fails { kv.Error }
     fn state() -> State
     fn list(want: Wanted) -> Vec<Row>
@@ -123,10 +141,33 @@ pub fn Store.whole(s: Store, id: str) -> Option<Whole> needs { std.sys.Fs } fail
     } }) })
 }
 
+pub fn Store.sources(s: Store) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let at = Map.new<str, u64>()
+    for f in s.requests.all { note(f, false, mut out, mut at) }
+    for f in s.calls.all { note(f, true, mut out, mut at) }
+    out.sort_by({ a, b => b.last.cmp(a.last) })
+    out
+}
+
+priv fn note(f: Fact, call: bool, mut out: Vec<Source>, mut at: Map<str, u64>) {
+    let i = at.lookup(f.service) ?? out.len()
+    if i == out.len() {
+        at.insert(f.service.clone(), i)
+        out.push(Source { service: f.service.clone(), requests: 0, calls: 0, last: 0 })
+    }
+    if call { out[i].calls += 1 } else { out[i].requests += 1 }
+    out[i].last = std.num.max<u64>(out[i].last, (f.at + f.took) / 1000000)
+}
+
 pub fn unix_now() -> u64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns, 0).to_u64() }
 
 // What runs while the store is locked hands failures out as values.
 priv fn take_in(mut s: Store, spans: Vec<Span>, now: u64) -> Result<Taken, kv.Error> needs { std.sys.Fs } { try s.take(spans.clone(), now) }
+priv fn take_calls_in(mut s: Store, calls: Vec<Fact>) -> Result<Taken, kv.Error> needs { std.sys.Fs } { try s.take_calls(calls.clone()) }
+priv fn boards_of(s: Store) -> Result<Vec<Dashboard>, kv.Error> needs { std.sys.Fs } { try s.dashboards() }
+priv fn save_in(mut s: Store, d: Dashboard) -> Result<(), kv.Error> needs { std.sys.Fs } { try s.save_dashboard(d) }
+priv fn drop_in(mut s: Store, id: str) -> Result<(), kv.Error> needs { std.sys.Fs } { try s.drop_dashboard(id) }
 priv fn whole_of(s: Store, id: str) -> Result<Option<Whole>, kv.Error> needs { std.sys.Fs } { try s.whole(id) }
 priv fn tick_all(mut s: Store, keep: u64, now: u64) -> Result<(), kv.Error> needs { std.sys.Fs } {
     try {
@@ -162,6 +203,27 @@ pub layer KeepOnDisk(dir: str, window: Window): Keeper needs { std.sys.Fs, std.s
         let r: Result<Option<Whole>, kv.Error> = std.sync.Shared.with_mutex(store, { mut s => whole_of(s, id) })
         r?
     }
+    fn take_calls(move calls: Vec<Fact>) -> Taken fails { kv.Error } {
+        let r: Result<Taken, kv.Error> = std.sync.Shared.with_mutex(store, { mut s => take_calls_in(mut s, calls) })
+        r?
+    }
+    fn answer(source: str, ask: Ask) -> Answer { std.sync.Shared.with_mutex(store, { mut s => if source == "requests" { s.requests.answer(ask) } else { s.calls.answer(ask) } }) }
+    fn records(source: str, ask: Ask, sort: str, limit: u64) -> Vec<Fact> {
+        std.sync.Shared.with_mutex(store, { mut s => if source == "requests" { s.requests.list(ask, sort, limit) } else { s.calls.list(ask, sort, limit) } })
+    }
+    fn sources() -> Vec<Source> { std.sync.Shared.with_mutex(store, { mut s => s.sources() }) }
+    fn boards() -> Vec<Dashboard> fails { kv.Error } {
+        let r: Result<Vec<Dashboard>, kv.Error> = std.sync.Shared.with_mutex(store, { mut s => boards_of(s) })
+        r?
+    }
+    fn save_board(d: Dashboard) fails { kv.Error } {
+        let r: Result<(), kv.Error> = std.sync.Shared.with_mutex(store, { mut s => save_in(mut s, d) })
+        r?
+    }
+    fn drop_board(id: str) fails { kv.Error } {
+        let r: Result<(), kv.Error> = std.sync.Shared.with_mutex(store, { mut s => drop_in(mut s, id) })
+        r?
+    }
     fn tick(keep: u64) -> bool {
         let now = unix_now()
         try {
@@ -181,7 +243,8 @@ pub layer KeepOnDisk(dir: str, window: Window): Keeper needs { std.sys.Fs, std.s
 priv fn from_here(req: http.Request) -> bool {
     let host = req.header("Host") ?? ""
     let name = if host.starts_with("[") { host.clone() } else { host[0..host.find(":") ?? host.len()].clone() }
-    if name != "localhost" && name != "127.0.0.1" && !name.starts_with("[::1]") { return false }
+    // The last is this machine as a program in Docker sees it.
+    if name != "localhost" && name != "host.docker.internal" && name != "127.0.0.1" && !name.starts_with("[::1]") { return false }
     if req.header("Origin") is .Some(o) { return o == "http://$host" }
     true
 }
@@ -217,6 +280,48 @@ priv fn asked_for(req: http.Request, name: str) -> str {
     ""
 }
 
+/// `name` as a number, or `usual`.
+priv fn asked_number(req: http.Request, name: str, usual: u64) -> u64 { std.num.parse_u64(asked_for(req, name)) ?? usual }
+
+/// What a panel wants to know. Times come in milliseconds.
+priv fn ask_of(req: http.Request) -> Ask {
+    let filters: Vec<Attr> = []
+    for pair in http.parse_query_pairs(std.bytes.to_str(req.query()) ?? "") ?? [] {
+        if pair.0 != "is" { continue }
+        let i = pair.1.find(":") ?? continue
+        filters.push(Attr { k: pair.1[0..i].clone(), v: pair.1[i + 1..pair.1.len()].clone() })
+    }
+    let most: u64 = 10000000000000
+    Ask {
+        measure: asked_for(req, "measure"), by: asked_for(req, "by"), filters
+        from: std.num.min<u64>(asked_number(req, "from", 0), most) * 1000000, to: std.num.min<u64>(asked_number(req, "to", 0), most) * 1000000
+        step: std.num.min<u64>(asked_number(req, "step", 60000), most) * 1000000, lines: std.num.clamp<u64>(asked_number(req, "lines", 8), 1, 50)
+    }
+}
+
+/// The JSON body, or why it can't be used.
+priv fn body_of<T: std.Json>(req: http.Request) -> Result<T, str> {
+    if !(req.header("Content-Type") ?? "").starts_with("application/json") { return .Err("send application/json") }
+    try { .Ok(std.json.decode<T>(std.bytes.to_str(req.body_bytes())?)?) } catch { _ => .Err("this is not what was expected") }
+}
+
+priv fn save(req: http.Request) -> http.Response needs { Keeper } {
+    let d = match body_of<Dashboard>(req) { .Ok(d) => d, .Err(why) => return say(400, why) }
+    let wrong = d.wrong()
+    if !wrong.is_empty() { return say(400, wrong) }
+    try {
+        Keeper.save_board(d)?
+        http.Response.json(200, d)
+    } catch { e => say(503, "can't store this now: $e") }
+}
+
+/// AI calls as JSON, for what doesn't speak OpenTelemetry.
+priv fn ingest_calls(req: http.Request) -> http.Response needs { Keeper } {
+    let calls = match body_of<Vec<Fact>>(req) { .Ok(c) => c, .Err(why) => return say(400, why) }
+    if calls.any({ c => c.id.is_empty() || c.at == 0 || c.model.is_empty() }) { return say(400, "each call needs an id, a time and a model") }
+    try { http.Response.json(200, Keeper.take_calls(move calls)?) } catch { e => say(503, "can't store this now: $e").with_header("Retry-After", "2") }
+}
+
 priv fn page(move body: str, kind: str) -> http.Response {
     http.Response.text(200, move body).with_content_type(kind).with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
@@ -228,7 +333,15 @@ pub layer Web: http.App needs { Keeper } {
         b.add(.Get, "/api/state", STATE)?
         b.add(.Get, "/api/traces", LIST)?
         b.add(.Get, "/api/traces/{id}", ONE)?
+        b.add(.Get, "/api/query", QUERY)?
+        b.add(.Get, "/api/records", RECORDS)?
+        b.add(.Get, "/api/sources", SOURCES)?
+        b.add(.Post, "/api/calls", CALLS)?
+        b.add(.Get, "/api/dashboards", BOARDS)?
+        b.add(.Put, "/api/dashboards", SAVE)?
+        b.add(.Delete, "/api/dashboards/{id}", DROP)?
         b.add(.Get, "/", PAGE)?
+        b.add(.Get, "/board.js", BOARD_JS)?
         b.add(.Get, "/app.js", APP_JS)?
         b.add(.Get, "/organ.js", ORGAN_JS)?
         b.add(.Get, "/style.css", STYLE)?
@@ -248,6 +361,21 @@ pub layer Web: http.App needs { Keeper } {
                     if Keeper.trace(id)? is .Some(t) { http.Response.json(200, t) } else { say(404, "no such trace") }
                 } catch { e => say(500, "can't read it: $e") }
             }
+            QUERY => {
+                let ask = ask_of(req)
+                if !MEASURES.any({ m => m == ask.measure }) { return say(400, "there is no such measure") }
+                http.Response.json(200, Keeper.answer(asked_for(req, "source"), ask))
+            }
+            RECORDS => http.Response.json(200, Keeper.records(asked_for(req, "source"), ask_of(req), asked_for(req, "sort"), std.num.clamp<u64>(asked_number(req, "limit", 100), 1, 1000)))
+            SOURCES => http.Response.json(200, Keeper.sources())
+            CALLS => ingest_calls(req)
+            BOARDS => try { http.Response.json(200, Keeper.boards()?) } catch { e => say(500, "can't read it: $e") }
+            SAVE => save(req)
+            DROP => try {
+                Keeper.drop_board(req.param(0) ?? "")?
+                http.Response.json(200, true)
+            } catch { e => say(503, "can't store this now: $e") }
+            BOARD_JS => page(PAGE_BOARD_JS.clone(), "text/javascript; charset=utf-8")
             PAGE => page(PAGE_HTML.clone(), "text/html; charset=utf-8")
             APP_JS => page(PAGE_APP_JS.clone(), "text/javascript; charset=utf-8")
             ORGAN_JS => page(PAGE_ORGAN_JS.clone(), "text/javascript; charset=utf-8")

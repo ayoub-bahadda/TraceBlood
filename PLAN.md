@@ -63,9 +63,9 @@ Also not verified: Linux, crashes, concurrency, sustained load.
 
 ## Scope of v1
 
-In: Python on Linux; traces, logs, AI calls; service map; root cause; one node; any S3-compatible store.
+In: Python on Linux; traces, logs, AI calls; dashboards (added 25 December 2026); service map; root cause; one node; any S3-compatible store.
 
-Out: metrics, other languages, eBPF, Kubernetes operator, dashboards, multi-tenancy, clustering,
+Out: metrics, other languages, eBPF, Kubernetes operator, multi-tenancy, clustering,
 session replay, OTLP/gRPC. **Also out, and in the first plan: storing prompts and answers.** It is the
 largest privacy risk and root cause doesn't need it. Revisit after release.
 
@@ -171,7 +171,8 @@ The first plan's week numbers are dropped until M0 and M1 show the real pace.
 **Status, 25 December 2026.** M1 and most of M2 work on macOS and Linux: launcher, ingest, durable store, waterfall,
 service map, and a root cause engine that is right on all 7 kinds of our own faults. Open from M0: the storage
 proof (task 7), the comparison with the official Collector (5) and an hour of sustained load (6). Open from M2:
-comparing the engine with the simple rule, and faults written by someone else.
+comparing the engine with the simple rule, and faults written by someone else. From M4, AI calls and their cost
+work, on dashboards of your own, for LiteLLM and anything that reports AI calls through OpenTelemetry.
 
 ## M0 tasks
 

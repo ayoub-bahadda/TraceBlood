@@ -1,7 +1,8 @@
 /// Keeps traces on disk, and sums them up as they complete.
 ///
 /// Keys: `s/TRACE/SPAN` a span, `p/TRACE` a trace not summed up yet, `t/START TRACE` a sum in time
-/// order, `n/TRACE` where to find a trace's sum, `i/START` an incident.
+/// order, `n/TRACE` where to find a trace's sum, `i/START` an incident. `a/START TRACE/SPAN` an AI call and
+/// `r/START TRACE` a request, for dashboards; `d/ID` a dashboard.
 namespace traceblood
 
 priv const SEC: u64 = 1000000000
@@ -42,9 +43,11 @@ pub linear struct Store {
     past: Vec<Incident>
     stored: u64
     repeated: u64
+    calls: Facts
+    requests: Facts
 }
 
-@derive(std.Json) pub struct Taken { new: u64, repeated: u64 }
+@derive(std.Json, Eq) pub struct Taken { new: u64, repeated: u64 }
 
 priv fn key(kind: str, rest: str) -> Vec<u8> { std.bytes.of_str("$kind/$rest") }
 
@@ -71,12 +74,16 @@ pub fn Store.open(dir: str, window: Window, now: u64) -> Store needs { std.sys.F
     past.truncate(50)
     let incident: Option<Incident> = .None
     if !past.is_empty() && past[0].until == 0 { incident = .Some(past.remove(0) ?? Incident {}) }
+    let calls = Facts {}
+    let _ = db.scan_prefix_each(b"a/", { _k, v => if read_json<Fact>(v) is .Some(x) { calls.add(x) } })?
+    let requests = Facts {}
+    let _ = db.scan_prefix_each(b"r/", { _k, v => if read_json<Fact>(v) is .Some(x) { requests.add(x) } })?
     // Traces that were still arriving.
     let waiting: Vec<str> = []
     let _ = db.scan_prefix_each(b"p/", { k, _v => waiting.push(std.bytes.to_str(k[2..k.len()]) ?? "") })?
     let live = Map.new<str, Live>()
     for t in waiting { live.insert(t.clone(), Live { spans: load_trace(db, t)?, first: now, last: now }) }
-    Store { db: move db, window, live: move live, sums: move sums, book: Map.new<str, str>(), incident: move incident, last_bad: now, past: move past, stored: 0, repeated: 0 }
+    Store { db: move db, window, live: move live, sums: move sums, book: Map.new<str, str>(), incident: move incident, last_bad: now, past: move past, stored: 0, repeated: 0, calls: move calls, requests: move requests }
 }
 
 /// Everything acknowledged is on disk already, so there is nothing to report here.
@@ -99,6 +106,7 @@ pub fn Store.take(mut s: Store, move spans: Vec<Span>, now: u64) -> Taken needs 
             continue
         }
         batch.put(key("s", name).view_of(), std.bytes.of_str(std.json.encode(span)).view_of())
+        if span.ai is .Some(call) { batch.put(call_key(call).view_of(), std.bytes.of_str(std.json.encode(call)).view_of()) }
         // Marked until summed up, so a crash in between is noticed. A late span of a finished trace
         // doesn't need it.
         if !s.live.contains(span.trace) && !s.db.contains(key("n", span.trace).view_of())? { batch.put(key("p", span.trace).view_of(), b"") }
@@ -108,6 +116,7 @@ pub fn Store.take(mut s: Store, move spans: Vec<Span>, now: u64) -> Taken needs 
     if !fresh.is_empty() { s.db.write_batch(batch)? }
     let n = fresh.len()
     for span in move fresh {
+        if span.ai is .Some(call) { s.calls.add(call.clone()) }
         if s.live.index_of_opt(span.trace) is .Some(i) {
             s.live.with_value_mut(i, { mut l =>
                 l.last = now
@@ -120,6 +129,51 @@ pub fn Store.take(mut s: Store, move spans: Vec<Span>, now: u64) -> Taken needs 
     s.stored += n
     s.repeated += repeated
     Taken { new: n, repeated }
+}
+
+priv fn call_key(f: Fact) -> Vec<u8> { key("a", "${padded(f.at)}${f.trace}/${f.id}") }
+
+/// Calls that were not seen as traces, such as those fetched from LiteLLM. `trace` and `id` tell them apart.
+pub fn Store.take_calls(mut s: Store, move calls: Vec<Fact>) -> Taken needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    let fresh: Vec<Fact> = []
+    let repeated: u64 = 0
+    let inside = Set.new<str>()
+    for f in move calls {
+        if !inside.insert("${f.at}/${f.trace}/${f.id}") || s.db.contains(call_key(f).view_of())? {
+            repeated += 1
+            continue
+        }
+        batch.put(call_key(f).view_of(), std.bytes.of_str(std.json.encode(f)).view_of())
+        fresh.push(f)
+    }
+    if !fresh.is_empty() { s.db.write_batch(batch)? }
+    let n = fresh.len()
+    s.calls.add_all(move fresh)
+    Taken { new: n, repeated }
+}
+
+/// The AI calls in `spans` that only pass on another one: an app's call to a gateway which made the real one.
+pub fn passed_on(spans: Vec<Span>) -> Vec<Fact> {
+    let at = Map.new<str, u64>()
+    for i in 0..spans.len() { if spans[i].ai.is_some() { at.insert(spans[i].id.clone(), i) } }
+    if at.len() < 2 { return [] }
+    let up = Map.new<str, str>()
+    for x in spans { up.insert(x.id.clone(), x.parent.clone()) }
+    let outer = Set.new<str>()
+    for x in spans {
+        if x.ai.is_none() { continue }
+        let p = x.parent.clone()
+        let hops: u64 = 0
+        while !p.is_empty() && hops < 256 {
+            if at.contains(p) { let _ = outer.insert(p.clone()) }
+            p = up.lookup(p) ?? ""
+            hops += 1
+        }
+    }
+    let out: Vec<Fact> = []
+    for x in spans { if outer.contains(x.id) { if x.ai is .Some(call) { out.push(call.clone()) } } }
+    out
 }
 
 /// Every stored span of `trace`, by start.
@@ -141,10 +195,20 @@ priv fn Store.settle(mut s: Store, now: u64) needs { std.sys.Fs } fails { kv.Err
     let done: Vec<Sum> = []
     for t in ready {
         let .Some(l) = s.live.shift_remove(t) else { continue }
+        for call in passed_on(l.spans) {
+            batch.delete(call_key(call).view_of())
+            s.calls.all.retain { x => x.id != call.id || x.trace != call.trace }
+        }
         if sum_up(l.spans, mut s.book) is .Some(sum) {
             let at = "${padded(sum.start)}$t"
             batch.put(key("t", at).view_of(), std.bytes.of_str(std.json.encode(sum)).view_of())
             batch.put(key("n", t).view_of(), std.bytes.of_str(at).view_of())
+            let request = Fact {
+                trace: t.clone(), at: sum.start, took: sum.dur, failed: sum.failed, service: sum.service.clone(), name: sum.name.clone()
+                error: if sum.origins.is_empty() { "" } else { clip("${sum.origins[0].node}: ${sum.origins[0].error}", 200) }
+            }
+            batch.put(key("r", at).view_of(), std.bytes.of_str(std.json.encode(request)).view_of())
+            s.requests.add(request)
             done.push(sum)
         } else if now < l.first + STUCK {
             // Its first span may still be on the way.
@@ -232,14 +296,66 @@ pub fn Store.forget(mut s: Store, keep: u64, now: u64) -> u64 needs { std.sys.Fs
         old.push(k.to_vec())
         old.len() < 200
     })?
-    if old.is_empty() { return 0 }
+    let calls: Vec<Vec<u8>> = []
+    let upto = key("a", padded(now.saturating_sub(keep * SEC)))
+    let _ = s.db.scan_each_while(.Some(b"a/"), .Some(upto.view_of()), { k, _v =>
+        calls.push(k.to_vec())
+        calls.len() < 1000
+    })?
+    if old.is_empty() && calls.is_empty() { return 0 }
     let batch = kv.WriteBatch.new()
     for k in old {
         let t = std.bytes.to_str(k[22..k.len()]) ?? ""
         let _ = s.db.scan_prefix_each(key("s", "$t/").view_of(), { sk, _v => batch.delete(sk) })?
         batch.delete(key("n", t).view_of())
+        batch.delete(key("r", std.bytes.to_str(k[2..k.len()]) ?? "").view_of())
         batch.delete(k.view_of())
     }
+    for k in calls { batch.delete(k.view_of()) }
     s.db.write_batch(batch)?
+    let from = now.saturating_sub(keep * SEC)
+    if s.calls.since(from) > 0 { s.calls.all = s.calls.all.slice(s.calls.since(from), s.calls.all.len()) }
+    if s.requests.since(from) > 0 { s.requests.all = s.requests.all.slice(s.requests.since(from), s.requests.all.len()) }
     old.len()
 }
+
+@derive(std.Json, Eq) pub struct Panel {
+    title: str = ""
+    /// `lines`, `bars`, `number`, `ranking` or `list`.
+    kind: str = "lines"
+    /// `calls` for AI calls, `requests` for whole requests.
+    source: str = "calls"
+    measure: str = "count"
+    by: str = ""
+    filters: Vec<Attr> = []
+    /// Columns of twelve, and rows.
+    w: u64 = 6
+    h: u64 = 3
+}
+@derive(std.Json, Eq) pub struct Dashboard { id: str = "", name: str = "", panels: Vec<Panel> = [] }
+
+priv fn among(x: str, list: [str]) -> bool { list.any({ y => y == x }) }
+
+/// What is wrong with `d`, or `""`.
+pub fn Dashboard.wrong(d: Dashboard) -> str {
+    if d.id.is_empty() || d.id.len() > 60 || std.bytes.of_str(d.id).any({ c => !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) }) { return "an id is made of a-z, 0-9 and -" }
+    if d.name.is_empty() || d.name.len() > 80 { return "a dashboard needs a name of at most 80 letters" }
+    if d.panels.len() > 40 { return "a dashboard holds 40 panels" }
+    for p in d.panels {
+        if !among(p.kind, ["lines", "bars", "number", "ranking", "list"]) { return "there is no panel \"${clip(p.kind, 20)}\"" }
+        if p.source != "calls" && p.source != "requests" { return "there is no source \"${clip(p.source, 20)}\"" }
+        if !among(p.measure, MEASURES) { return "there is no measure \"${clip(p.measure, 20)}\"" }
+        if !p.by.is_empty() && !among(p.by, FIELDS) { return "nothing can be split by \"${clip(p.by, 20)}\"" }
+        for a in p.filters { if !among(a.k, FIELDS) || a.v.len() > 300 { return "there is no filter \"${clip(a.k, 20)}\"" } }
+        if p.w < 2 || p.w > 12 || p.h < 1 || p.h > 8 || p.title.len() > 120 { return "a panel is 2 to 12 wide and 1 to 8 high" }
+    }
+    ""
+}
+
+pub fn Store.dashboards(s: Store) -> Vec<Dashboard> needs { std.sys.Fs } fails { kv.Error } {
+    let out: Vec<Dashboard> = []
+    let _ = s.db.scan_prefix_each(b"d/", { _k, v => if read_json<Dashboard>(v) is .Some(d) { out.push(d) } })?
+    out
+}
+pub fn Store.save_dashboard(mut s: Store, d: Dashboard) needs { std.sys.Fs } fails { kv.Error } { s.db.put(key("d", d.id).view_of(), std.bytes.of_str(std.json.encode(d)).view_of())? }
+pub fn Store.drop_dashboard(mut s: Store, id: str) needs { std.sys.Fs } fails { kv.Error } { s.db.delete(key("d", id).view_of())? }

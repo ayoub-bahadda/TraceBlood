@@ -23,6 +23,37 @@ build/traceblood run -- python app.py
 OpenTelemetry into `~/.traceblood/python`. If anything about tracing goes wrong, the app starts without it.
 Any other program that sends OpenTelemetry traces over HTTP (protobuf) works too.
 
+## Dashboards for AI usage
+
+Open **dashboards**. *AI usage* shows what is spent, by whom, on which model, how fast answers come, how much of
+each key's budget is gone, and why calls fail. Click a name to see only that. **edit** lets you add panels,
+drag them about and resize them; **new dashboard** starts an empty one.
+
+A LiteLLM on this computer sends its calls by itself. In its `config.yaml`:
+
+```yaml
+litellm_settings:
+  callbacks: ["otel"]
+```
+
+```sh
+OTEL_EXPORTER=http/protobuf OTEL_ENDPOINT=http://127.0.0.1:4318/v1/traces litellm --config config.yaml
+```
+
+A LiteLLM elsewhere can't reach this computer, so TraceBlood asks it, every ten seconds:
+
+```sh
+export LITELLM_KEY=sk-…        # a key that may see spend logs, and best nothing else
+traceblood connect --litellm https://your-gateway.example.com
+```
+
+On a Mac, `lab/my-gateway.sh` does that with the key in the keychain.
+
+Use one way or the other for the same gateway, or its calls count twice. Anything else can send AI calls as
+OpenTelemetry traces, or as JSON to `POST /api/calls`.
+
+To try it without paying for anything: `make ai` runs a LiteLLM with a pretend provider (needs uv and Docker).
+
 ### With the demo shop
 
 Six small services, and faults you can switch on:
@@ -46,13 +77,15 @@ There is no model and no chance in it: the same requests give the same answer, w
 
 ## What was measured
 
-On an Apple M5, 25 December 2026. Repeat it with `make score`, `make crash` and `make load`.
+On an Apple M5, 25 December 2026. Repeat it with `make score`, `make crash`, `make load` and `make many`.
 
 | | |
 |---|---|
 | Faults named correctly | 12 of 12 runs of 7 kinds, 5 to 7 s after each began. One kind is harmless and must raise no alarm |
 | Killed while receiving | macOS: 31 times, 50,442 acknowledged spans. Linux: 11 times, 77,776. 0 lost, 0 doubled |
 | Load | 5,000 small spans a second for 30 s: all accepted, half within 5 ms, 99% within 151 ms, 48 MB of memory |
+| Dashboards | 200,000 calls stored in 3.3 s; a question over all of them takes 6 to 22 ms; 126 MB of memory |
+| Same numbers as LiteLLM | 495 calls: count, failures, cost and tokens equal its own log exactly, sent and fetched |
 | Program size | 2.2 MB |
 
 **Read the first line with care.** We wrote both the faults and the engine, and fixed the engine twice after it
@@ -60,16 +93,16 @@ blamed the wrong service. Faults it has never seen will be harder.
 
 ## What it can't do yet
 
-- Logs, AI cost, alerts, and history beyond the last 20 minutes on screen. Older requests are kept for 7 days
-  and can be opened by address.
+- Logs and alerts. Dashboards show up to 30 days (start with `--keep 30`) and the newest 200,000 calls.
+- Know a price LiteLLM doesn't know. Such calls are counted and shown as having no known price.
 - Tell you that a service stopped if nothing calls it any more.
 - Separate two causes at the same time. It shows the one that hurts more.
 - Python only for `run`, version 3.10 or newer.
 
 ## What it stores
 
-Traces, in `~/.traceblood/data`. Prompts, model answers, query strings and anything named like a password are
-removed before writing. Database statements are kept, so values written directly into SQL are too.
+Traces, in `~/.traceblood/data`. Prompts, model answers, query strings, API keys and anything named like a password
+are removed before writing. The names of people, teams and keys are kept, because dashboards are about them. Database statements are kept, so values written directly into SQL are too.
 
 See [PLAN.md](PLAN.md) for where this is going and [docs/decisions.md](docs/decisions.md) for why it is built
 this way. Apache-2.0.

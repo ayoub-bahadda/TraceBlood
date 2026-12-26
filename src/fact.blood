@@ -1,0 +1,284 @@
+/// What dashboards are drawn from: one small record for each AI call and each request.
+namespace traceblood
+
+@derive(std.Json, Eq) pub struct Fact {
+    trace: str = ""
+    /// The span it was read from.
+    id: str = ""
+    /// Unix nanoseconds, and how long it took.
+    at: u64 = 0
+    took: u64 = 0
+    failed: bool = false
+    error: str = ""
+    /// Who reported it, and what was asked.
+    service: str = ""
+    name: str = ""
+
+    // The rest is only known for AI calls.
+    model: str = ""
+    provider: str = ""
+    user: str = ""
+    team: str = ""
+    /// The name of the API key, never the key.
+    key: str = ""
+    input: u64 = 0
+    output: u64 = 0
+    /// Billionths of a dollar. Without `priced`, the cost is not known, which is not the same as free.
+    cost: u64 = 0
+    priced: bool = false
+    /// Answered from a cache.
+    hit: bool = false
+    /// What the key has spent before this call and may spend, in billionths of a dollar; 0 for no limit.
+    spent: u64 = 0
+    budget: u64 = 0
+}
+
+/// Billionths of a dollar, or 0 for what isn't an amount.
+pub fn nanos(dollars: str) -> u64 {
+    let d = std.num.parse_f64(dollars) ?? 0.0
+    // Above this it can't be an amount of money, and would not fit.
+    if !(d > 0.0) || d > 1000000000.0 { return 0 }
+    (d * 1000000000.0).round().to_u64()
+}
+
+/// An error in few words, without the amount that makes every budget message different.
+pub fn tidy(error: str) -> str { clip(error[0..error.find(" Current cost:") ?? error.len()].clone(), 200) }
+
+/// Which AI call `s` reports, if it does. `get` finds the first of several attributes, `""` if there is none.
+///
+/// Reads the OpenTelemetry conventions for AI, and what LiteLLM adds to them.
+pub fn ai_call(s: Span, get: |[str]| -> str) -> Option<Fact> {
+    let op = get(["gen_ai.operation.name"])
+    // An agent or a tool is not a call to a model. It contains some.
+    if op == "invoke_agent" || op == "create_agent" || op == "execute_tool" || op == "invoke_workflow" { return .None }
+    let model = get(["gen_ai.request.model", "gen_ai.response.model"])
+    if model.is_empty() || op.is_empty() { return .None }
+    let price = get(["gen_ai.cost.total_cost", "gen_ai.usage.cost"])
+    let cost = nanos(price)
+    let hit = get(["litellm.cache_hit"]) == "true"
+    let input = std.num.parse_u64(get(["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens"])) ?? 0
+    let output = std.num.parse_u64(get(["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens"])) ?? 0
+    .Some(Fact {
+        trace: s.trace.clone(), id: s.id.clone(), at: s.start, took: s.dur, failed: s.failed, error: tidy(s.error), service: s.service.clone(), name: op
+        model, provider: get(["gen_ai.provider.name", "gen_ai.system"])
+        user: get(["metadata.user_api_key_end_user_id", "llm.user", "enduser.id", "user.id", "metadata.user_api_key_user_email", "metadata.user_api_key_user_id"])
+        team: get(["metadata.user_api_key_team_alias", "metadata.user_api_key_team_id"])
+        key: get(["metadata.user_api_key_alias"])
+        input, output, cost, hit
+        // LiteLLM says 0 for a model it has no price for.
+        priced: cost > 0 || hit || (!price.is_empty() && input + output == 0)
+        spent: nanos(get(["metadata.user_api_key_spend"])), budget: nanos(get(["metadata.user_api_key_max_budget"]))
+    })
+}
+
+/// Facts in order of time, the newest `most` of them.
+pub struct Facts { all: Vec<Fact> = [], most: u64 = 200000 }
+
+pub fn Facts.add(mut f: Facts, move x: Fact) {
+    // Nearly always the newest one.
+    let i = f.all.len()
+    while i > 0 && f.all[i - 1].at > x.at { i -= 1 }
+    if i == f.all.len() { f.all.push(move x) } else { f.all.insert(i, move x) ?? () }
+    f.trim()
+}
+
+/// Many at once, in any order.
+pub fn Facts.add_all(mut f: Facts, move more: Vec<Fact>) {
+    f.all.append_move(move more)
+    f.all.sort_by({ a, b => a.at.cmp(b.at) })
+    f.trim()
+}
+
+/// Now and then, because removing from the front moves everything.
+priv fn Facts.trim(mut f: Facts) { if f.all.len() > f.most + f.most / 10 { f.all = f.all.slice(f.all.len() - f.most, f.all.len()) } }
+
+/// The first position with a time of at least `t`.
+pub fn Facts.since(f: Facts, t: u64) -> u64 {
+    let a: u64 = 0
+    let b = f.all.len()
+    while a < b {
+        let m = (a + b) / 2
+        if f.all[m].at < t { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+/// What `f` says about `what`, as text to group and filter by.
+pub fn Fact.field(f: Fact, what: str) -> str {
+    let v = match what {
+        "model" => f.model.clone()
+        "provider" => f.provider.clone()
+        "user" => f.user.clone()
+        "team" => f.team.clone()
+        "key" => f.key.clone()
+        "service" => f.service.clone()
+        "name" => f.name.clone()
+        "error" => if f.failed { f.error.clone() } else { "no error" }
+        "result" => if f.failed { "failed" } else { "ok" }
+        _ => ""
+    }
+    if v.is_empty() { "not set" } else { v }
+}
+
+/// What a panel asks.
+pub struct Ask {
+    /// `count`, `cost`, `tokens`, `input`, `output`, `failed`, `failed_share`, `p50`, `p95` or `budget`.
+    measure: str = "count"
+    /// A field to split by, or `""`.
+    by: str = ""
+    filters: Vec<Attr> = []
+    /// Unix nanoseconds: from, up to but not including.
+    from: u64 = 0
+    to: u64 = 0
+    step: u64 = 0
+    /// More lines than this are added up as `other`.
+    lines: u64 = 8
+}
+
+/// Costs are billionths of a dollar, times microseconds, shares hundredths of a percent.
+@derive(std.Json, Eq) pub struct Line { name: str = "", total: Option<u64> = .None, values: Vec<Option<u64>> = [] }
+@derive(std.Json, Eq) pub struct Answer {
+    lines: Vec<Line> = []
+    /// Over everything asked for, and over the same length of time before it.
+    total: Option<u64> = .None
+    was: Option<u64> = .None
+    count: u64 = 0
+    /// AI calls whose cost isn't known, so a cost can be read for what it is.
+    unpriced: u64 = 0
+    /// How many groups there are, shown or not.
+    groups: u64 = 0
+    /// When the oldest record is from, in milliseconds; 0 if there is none.
+    oldest: u64 = 0
+}
+
+pub const MEASURES: [str; 10] = ["count", "cost", "tokens", "input", "output", "failed", "failed_share", "p50", "p95", "budget"]
+pub const FIELDS: [str; 9] = ["model", "provider", "user", "team", "key", "service", "name", "error", "result"]
+
+priv struct Cell { n: u64 = 0, failed: u64 = 0, sum: u64 = 0, times: Vec<u64> = [], last: u64 = 0 }
+
+priv fn adds_times(measure: str) -> bool { measure == "p50" || measure == "p95" }
+
+priv fn Cell.put(mut c: Cell, f: Fact, measure: str) {
+    c.n += 1
+    if f.failed { c.failed += 1 }
+    match measure {
+        "cost" => c.sum += f.cost
+        "tokens" => c.sum += f.input + f.output
+        "input" => c.sum += f.input
+        "output" => c.sum += f.output
+        // How much of its budget the key has used, as of the latest call that has one.
+        "budget" => if f.budget > 0 { c.last = std.num.max<u64>((f.spent + f.cost) * 10000 / f.budget, 1) }
+        _ => ()
+    }
+    if adds_times(measure) { c.times.push(f.took / 1000) }
+}
+
+/// `.None` where there is nothing to say, such as the time taken by no calls.
+priv fn Cell.value(mut c: Cell, measure: str) -> Option<u64> {
+    match measure {
+        "count" => .Some(c.n)
+        "failed" => .Some(c.failed)
+        "failed_share" => if c.n == 0 { .None } else { .Some(c.failed * 10000 / c.n) }
+        "p50" | "p95" => {
+            if c.times.is_empty() { return .None }
+            c.times.sort_unstable_by({ a, b => a.cmp(b) })
+            let share: u64 = if measure == "p50" { 50 } else { 95 }
+            .Some(c.times[(c.times.len() * share + 99) / 100 - 1])
+        }
+        "budget" => if c.last == 0 { .None } else { .Some(c.last) }
+        _ => .Some(c.sum)
+    }
+}
+
+pub fn Fact.fits(f: Fact, filters: Vec<Attr>) -> bool { filters.all({ a => f.field(a.k) == a.v }) }
+
+/// Answers `ask` from everything in `facts`.
+pub fn Facts.answer(facts: Facts, ask: Ask) -> Answer {
+    let out = Answer { oldest: if facts.all.is_empty() { 0 } else { facts.all[0].at / 1000000 } }
+    if ask.to <= ask.from || ask.step == 0 { return out }
+    let a = facts.since(ask.from)
+    let b = facts.since(ask.to)
+
+    // Which groups there are, and how they rank.
+    let all = Cell {}
+    let place = Map.new<str, u64>()
+    let names: Vec<str> = []
+    let sums: Vec<Cell> = []
+    for i in a..b {
+        let f = facts.all[i]
+        if !f.fits(ask.filters) { continue }
+        all.put(f, ask.measure)
+        if !f.priced && !f.failed { out.unpriced += 1 }
+        let name = if ask.by.is_empty() { "" } else { f.field(ask.by) }
+        let k = place.lookup(name) ?? names.len()
+        if k == names.len() {
+            place.insert(name.clone(), k)
+            names.push(name)
+            sums.push(Cell {})
+        }
+        sums[k].put(f, ask.measure)
+    }
+    out.count = all.n
+    out.groups = names.len()
+    // Several keys' budgets don't add up to one.
+    if ask.measure != "budget" || names.len() == 1 { out.total = all.value(ask.measure) }
+
+    let before = Cell {}
+    for i in facts.since(ask.from.saturating_sub(ask.to - ask.from))..a { if facts.all[i].fits(ask.filters) { before.put(facts.all[i], ask.measure) } }
+    // Compared only if the time before was really seen.
+    if before.n > 0 && ask.measure != "budget" { out.was = before.value(ask.measure) }
+
+    let totals: Vec<(u64, Option<u64>)> = []
+    for k in 0..names.len() { totals.push((k, sums[k].value(ask.measure))) }
+    totals.sort_by({ x, y => if x.1 == y.1 { names[x.0].cmp(names[y.0]) } else { (y.1 ?? 0).cmp(x.1 ?? 0) } })
+
+    // Too many to tell apart: the rest becomes one line.
+    let shown = std.num.min<u64>(totals.len(), ask.lines)
+    let line_of: Vec<u64> = names.map({ _ => shown })
+    for r in 0..shown { line_of[totals[r].0] = r }
+    let more = totals.len() > shown
+    let steps = std.num.min<u64>((ask.to - ask.from + ask.step - 1) / ask.step, 1000)
+    let cells: Vec<Vec<Cell>> = []
+    let rest = Cell {}
+    for _ in 0..shown + (if more { 1u64 } else { 0u64 }) {
+        let row: Vec<Cell> = []
+        for _ in 0..steps { row.push(Cell {}) }
+        cells.push(row)
+    }
+    for i in a..b {
+        let f = facts.all[i]
+        if !f.fits(ask.filters) { continue }
+        let r = line_of[place.lookup(if ask.by.is_empty() { "" } else { f.field(ask.by) }) ?? 0]
+        if r == shown { rest.put(f, ask.measure) }
+        let t = (f.at - ask.from) / ask.step
+        if t < steps { cells[r][t].put(f, ask.measure) }
+    }
+    for r in 0..cells.len() {
+        let values: Vec<Option<u64>> = []
+        for t in 0..steps { values.push(cells[r][t].value(ask.measure)) }
+        let (name, total) = if r < shown { (names[totals[r].0].clone(), totals[r].1) } else { ("other", rest.value(ask.measure)) }
+        out.lines.push(Line { name, total, values })
+    }
+    out
+}
+
+/// Single records, newest first, or by `sort`: `cost`, `took` or `tokens`, most first.
+pub fn Facts.list(facts: Facts, ask: Ask, sort: str, limit: u64) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    let i = facts.since(ask.to)
+    let first = facts.since(ask.from)
+    while i > first {
+        i -= 1
+        if !facts.all[i].fits(ask.filters) { continue }
+        out.push(facts.all[i].clone())
+        if sort.is_empty() && out.len() == limit { break }
+    }
+    match sort {
+        "cost" => out.sort_by({ a, b => b.cost.cmp(a.cost) })
+        "took" => out.sort_by({ a, b => b.took.cmp(a.took) })
+        "tokens" => out.sort_by({ a, b => (b.input + b.output).cmp(a.input + a.output) })
+        _ => ()
+    }
+    out.truncate(limit)
+    out
+}

@@ -1,7 +1,7 @@
 # TraceBlood. Needs the Blood toolchain in package.blood and a C compiler.
 BLOOD ?= blood
 
-.PHONY: all check test build linux shop score crash load
+.PHONY: all check test build linux shop score crash load ai many
 all: check test build
 
 check: src/assets.blood
@@ -15,7 +15,7 @@ build: src/assets.blood
 	@mkdir -p build
 	$(BLOOD) build traceblood.main --release -o build/traceblood
 
-src/assets.blood: ui/index.html ui/app.js site/organ.js site/style.css site/mark.svg tools/python.sh tools/assets.sh
+src/assets.blood: ui/index.html ui/app.js ui/board.js site/organ.js site/style.css site/mark.svg tools/python.sh tools/assets.sh
 	tools/assets.sh && touch $@
 
 # A Linux program, built and tested in Docker.
@@ -31,3 +31,8 @@ crash:
 	python3 lab/crash.py
 load:
 	python3 lab/load.py
+many:
+	python3 lab/many.py
+# LiteLLM with a pretend provider and people using it.
+ai:
+	lab/ai/ai.sh
