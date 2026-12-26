@@ -80,6 +80,25 @@ test "an incident opens, keeps its start and its cause, closes by itself, and su
     }
 }
 
+test "trouble that pauses for a moment is one incident, and later trouble is another" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/data", Window { now: 10, before: 60 }, T0)?
+        defer Store.close(move s)
+        live_through(mut s, 0, 60, Shop {})?
+        live_through(mut s, 60, 20, Shop { db: 1900 })?
+        let id = if s.incident is .Some(i) { i.id } else { 0 }
+        assert id > 0
+        live_through(mut s, 80, 35, Shop {})?
+        assert s.incident.is_none() && s.past.len() == 1
+        live_through(mut s, 115, 20, Shop { db: 1900 })?
+        assert s.past.is_empty() && (if s.incident is .Some(i) { i.id == id && i.since == id && i.until == 0 } else { false })
+        live_through(mut s, 135, 150, Shop {})?
+        assert s.incident.is_none() && s.past.len() == 1 && s.past[0].id == id
+        live_through(mut s, 285, 20, Shop { db: 1900 })?
+        assert s.past.len() == 1 && (if s.incident is .Some(i) { i.id > id } else { false })
+    }
+}
+
 test "old traces are forgotten completely, new ones stay" {
     provide { std.sys.MemFs } {
         let s = Store.open("/data", wide(), T0)?

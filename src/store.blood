@@ -11,6 +11,8 @@ priv const QUIET: u64 = 2 * SEC
 priv const STUCK: u64 = 60 * SEC
 /// Sums held in memory for comparing now with before.
 priv const RECENT: u64 = 20 * 60 * SEC
+/// The same trouble back within this time is the same incident.
+priv const AGAIN: u64 = 60 * SEC
 priv const MAX_SUMS: u64 = 20000
 priv const MAX_LIVE: u64 = 20000
 /// Spans of one trace that are looked at together. The rest are stored but not summed up.
@@ -25,6 +27,11 @@ priv const MAX_TRACE: u64 = 2000
     since: u64 = 0
     until: u64 = 0
     finding: Finding = Finding {}
+}
+
+priv fn Incident.same(i: Incident, f: Finding) -> bool {
+    let o = i.finding
+    o.cause == f.cause && o.symptom == f.symptom && o.service == f.service && o.name == f.name
 }
 
 priv struct Live { spans: Vec<Span>, first: u64, last: u64 }
@@ -263,6 +270,8 @@ pub fn Store.tick(mut s: Store, now: u64) needs { std.sys.Fs } fails { kv.Error 
     let open = std.mem.take(mut s.incident)
     if found is .Some(f) {
         s.last_bad = now
+        let back = open.is_none() && !s.past.is_empty() && s.past[0].same(f) && f.since < s.past[0].until + AGAIN
+        if back { open = try { .Some(s.past.remove(0)?) } catch { std.NotFound { .. } => .None } }
         let i = Incident { id: f.since, since: f.since, finding: f }
         if open is .Some(o) {
             // It began when it first began, whatever is in view now.
@@ -272,7 +281,7 @@ pub fn Store.tick(mut s: Store, now: u64) needs { std.sys.Fs } fails { kv.Error 
             // Don't trade an answer for a shrug while it fades.
             if i.finding.cause.is_empty() && !o.finding.cause.is_empty() { i.finding = o.finding.clone() }
         }
-        let changed = if open is .Some(o) { o.finding.cause != i.finding.cause || o.finding.title != i.finding.title } else { true }
+        let changed = if open is .Some(o) { back || o.finding.cause != i.finding.cause || o.finding.title != i.finding.title } else { true }
         if changed { s.save_incident(i)? }
         s.incident = .Some(i)
         return
