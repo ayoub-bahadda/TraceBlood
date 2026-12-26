@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="14" role="img" aria-label="Python apps, LiteLLM and other programs send data to TraceBlood, which cleans it, stores it on disk, and shows causes, dashboards and requests in the browser">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" fill="#dc1f3a"/></marker></defs>
+  <rect width="960" height="430" fill="#0b0b0b"/>
+  <g fill="#8a8784" font-size="12"><text x="24" y="30">WHAT IS WATCHED</text><text x="376" y="30">TRACEBLOOD, ONE PROGRAM ON 127.0.0.1</text><text x="776" y="30">WHAT YOU SEE</text></g>
+  <g fill="#151412" stroke="#3a3836">
+    <rect x="24" y="50" width="220" height="70"/><rect x="24" y="140" width="220" height="70"/><rect x="24" y="230" width="220" height="70"/><rect x="24" y="320" width="220" height="70"/>
+    <rect x="776" y="50" width="160" height="70"/><rect x="776" y="140" width="160" height="70"/><rect x="776" y="230" width="160" height="70"/>
+  </g>
+  <rect x="376" y="50" width="310" height="340" fill="none" stroke="#dc1f3a" stroke-width="2"/>
+  <g fill="#151412" stroke="#3a3836"><rect x="396" y="70" width="270" height="60"/><rect x="396" y="150" width="270" height="60"/><rect x="396" y="230" width="125" height="60"/><rect x="541" y="230" width="125" height="60"/><rect x="396" y="310" width="270" height="60"/></g>
+  <g fill="#f0f0f0">
+    <text x="40" y="80">Python app</text><text x="40" y="170">LiteLLM, same machine</text><text x="40" y="260">LiteLLM, elsewhere</text><text x="40" y="350">Anything else</text>
+    <text x="412" y="95">Read and clean</text><text x="412" y="175">Store on disk</text><text x="412" y="255">Find cause</text><text x="557" y="255">Count</text><text x="412" y="335">Web server and API</text>
+    <text x="792" y="80">Now</text><text x="792" y="170">Dashboards</text><text x="792" y="260">Requests</text>
+  </g>
+  <g fill="#8a8784" font-size="12">
+    <text x="40" y="102">traceblood run -- …</text><text x="40" y="192">callbacks: ["otel"]</text><text x="40" y="282">traceblood connect</text><text x="40" y="372">OTLP traces or JSON</text>
+    <text x="412" y="115">drops prompts, answers, secrets</text><text x="412" y="195">synced before it says "received"</text><text x="412" y="275">no AI in it</text><text x="557" y="275">for charts</text><text x="412" y="355">pages are inside the program</text>
+    <text x="792" y="102">map and cause</text><text x="792" y="192">cost and usage</text><text x="792" y="282">every detail</text>
+  </g>
+  <g stroke="#dc1f3a" stroke-width="2" fill="none">
+    <path d="M244 85H392" marker-end="url(#a)"/><path d="M244 175H310V100H392" marker-end="url(#a)"/><path d="M244 265H310V100"/><path d="M244 355H310V260"/>
+    <path d="M531 130V148" marker-end="url(#a)"/><path d="M458 210V228" marker-end="url(#a)"/><path d="M603 210V228" marker-end="url(#a)"/><path d="M458 290V308" marker-end="url(#a)"/><path d="M603 290V308" marker-end="url(#a)"/>
+    <path d="M666 340H730V85H772" marker-end="url(#a)"/><path d="M730 175H772" marker-end="url(#a)"/><path d="M730 265H772" marker-end="url(#a)"/>
+  </g>
+</svg>

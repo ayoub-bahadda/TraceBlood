@@ -101,6 +101,7 @@ On an Apple M5, 25 December 2026. Repeat it with `make score`, `make crash`, `ma
 
 | | |
 |---|---|
+| [Guide](docs/guide.md) | The whole application: setup, use, how it works, security and limits |
 | [LiteLLM](docs/litellm.md) | Connecting a gateway, and what is stored |
 | [Demo](docs/demo.md) | A small shop you can break, and a LiteLLM that costs nothing |
 | [Decisions](docs/decisions.md) | What was chosen, and why |
