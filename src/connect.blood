@@ -1,4 +1,4 @@
-/// `traceblood connect`: asks a LiteLLM that can't reach this computer for its calls, and hands them on.
+/// Asks a LiteLLM for its calls and reads what it answers.
 namespace traceblood
 
 @derive(std.Json) pub struct LogProblem { error_code: Option<std.json.Value> = .None, error_class: Option<str> = .None, error_message: Option<str> = .None }
@@ -141,26 +141,27 @@ priv fn explain(status: u16) -> str {
     }
 }
 
-priv struct Trouble { say: str }
+pub struct Trouble { say: str }
+
+/// The reason alone, without the long address that was asked.
+pub fn short_reason(e: str) -> str { clip(e[(try { e.find("sort_order=asc: ")? + 16 } catch { std.NotFound { .. } => 0u64 })..e.len()].clone(), 200) }
 
 /// Fetches everything that started from `from` to `to`, a page at a time, and stores it. Returns how many were new.
-priv fn fetch_calls(gate: str, name: str, secret: str, to_url: str, from: u64, to: u64) -> u64 needs { http.Client } fails { Trouble } {
+pub fn fetch_calls(gate: str, name: str, secret: str, from: u64, to: u64) -> u64 needs { http.Client, Keeper } fails { Trouble } {
     let page: u64 = 1
     let new: u64 = 0
     while true {
         let url = "$gate/spend/logs/v2?start_date=${log_time(from)}&end_date=${log_time(to)}&page=$page&page_size=100&sort_by=startTime&sort_order=asc"
-        let req = try { http.ClientRequest.get(url).with_bearer(secret)?.with_max_response_bytes(67108864) } catch { _ => fail Trouble { say: "LITELLM_KEY can't be used as a key" } }
+        let req = try { http.ClientRequest.get(url).with_bearer(secret)?.with_max_response_bytes(67108864) } catch { _ => fail Trouble { say: "this key or address can't be used" } }
         let got = try { http.Client.execute(req)? } catch {
-            e => fail Trouble { say: "can't reach $gate: $e" }
+            e => fail Trouble { say: "can't reach it: ${short_reason("$e")}" }
         }
         if got.status != 200 { fail Trouble { say: explain(got.status) } }
         let logs = try { std.json.decode<LogPage>(std.bytes.to_str(got.body)?)? } catch { _ => fail Trouble { say: "LiteLLM's answer is not a spend log" } }
         let calls: Vec<Fact> = []
         for l in logs.data { if l.call(name) is .Some(f) { calls.push(f) } else if l.used(name) is .Some(f) { calls.push(f) } }
         if !calls.is_empty() {
-            let put = try { http.Client.execute(http.ClientRequest.post("$to_url/api/calls").with_json(calls))? } catch { e => fail Trouble { say: "can't reach TraceBlood at $to_url: $e" } }
-            if put.status != 200 { fail Trouble { say: "TraceBlood did not take the calls (HTTP ${put.status})" } }
-            new += (std.json.decode<Taken>(std.bytes.to_str(put.body) ?? "") ?? Taken { new: 0, repeated: 0 }).new
+            new += try { Keeper.take_calls(move calls)?.new } catch { e => fail Trouble { say: "can't store its calls: $e" } }
         }
         // The number of pages it reports stops being true for long logs.
         if logs.data.len() < 100 { return new }
@@ -179,37 +180,14 @@ pub fn safe_gate(gate: str) -> bool {
     gate.starts_with("http://") && (name == "127.0.0.1" || name == "localhost")
 }
 
-/// The last `days` before `now` in pieces of at most six hours, oldest first.
-pub fn parts_of(now: u64, days: u64) -> Vec<(u64, u64)> {
+/// The time from `from` to `now` in pieces of at most six hours, oldest first.
+pub fn parts_of(from: u64, now: u64) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
-    let at = now.saturating_sub(days * 86400 * SECOND)
+    let at = from
     while at < now {
         let upto = std.num.min<u64>(at + 6 * 3600 * SECOND, now)
         out.push((at, upto))
         at = upto
     }
     out
-}
-
-/// Fetches the last `days`, then keeps up. Returns only if that can't work.
-pub fn keep_up(gate: str, name: str, secret: str, to_url: str, days: u64) -> str needs { std.sys.Host } {
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        // The past, six hours at a time.
-        let sum: u64 = 0
-        for part in parts_of(unix_now(), days) { try { sum += fetch_calls(gate, name, secret, to_url, part.0, part.1)? } catch { Trouble { say } => return say } }
-        std.sys.Stdio.eprintln("traceblood: fetched $sum calls of the last $days days. new ones follow. stop with Ctrl-C")
-        let last = ""
-        while true {
-            std.sys.Clock.sleep(std.time.Duration { ns: 10000000000 })
-            let now = unix_now()
-            // LiteLLM writes its log late, and by start time. What is already here is recognized.
-            let said = try {
-                let _ = fetch_calls(gate, name, secret, to_url, now.saturating_sub(900 * SECOND), now)?
-                ""
-            } catch { Trouble { say } => say }
-            if said != last { std.sys.Stdio.eprintln(if said.is_empty() { "traceblood: connected again" } else { "traceblood: $said. trying again" }) }
-            last = said
-        }
-    }
-    ""
 }

@@ -173,10 +173,10 @@ test "a key is only sent encrypted, or to this computer" {
 }
 
 test "the past is fetched once, in pieces without gaps" {
-    let parts = parts_of(T0, 7)
+    let parts = parts_of(T0 - 7 * 86400 * 1000000000, T0)
     assert parts.len() == 28 && parts[0].0 == T0 - 7 * 86400 * 1000000000 && parts[27].1 == T0
     for i in 1..parts.len() { assert parts[i].0 == parts[i - 1].1 }
-    assert parts_of(T0, 0).is_empty()
+    assert parts_of(T0, T0).is_empty()
 }
 
 priv const LOG: str = r#"{"data":[

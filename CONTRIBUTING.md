@@ -22,6 +22,7 @@ make check test build
 | `src/fact.blood` | Answers what dashboards ask |
 | `src/store.blood` | Everything on disk |
 | `src/connect.blood` | Asks LiteLLM for its calls |
+| `src/gates.blood` | Remembers the gateways, and keeps asking them |
 | `src/server.blood` | The web server and its API |
 | `ui/`, `site/` | The app's pages and the website. They share `site/style.css` and `site/organ.js` |
 | `lab/` | Demo services, faults and measurements |

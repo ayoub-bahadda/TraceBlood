@@ -1,0 +1,207 @@
+/// The gateways that TraceBlood asks for their calls. They are added on the connect page, or with
+/// `traceblood connect`, and are asked again after every start.
+///
+/// They are in a file of their own, `gateways.json`, which only its owner can read, because it holds
+/// their keys. Nothing here gives a key back.
+namespace traceblood
+
+/// How far back a new gateway is read.
+priv const PAST_DAYS: u64 = 30
+/// LiteLLM writes its log late and by start time, so this much is asked for again.
+priv const OVERLAP: u64 = 900 * SECOND
+/// How often progress is written down. What is asked for twice is recognized.
+priv const NOTE_EVERY: u64 = 300 * SECOND
+
+@derive(std.Json, Eq) pub struct Gate {
+    /// Also what its calls are filed under, so it never changes.
+    name: str = ""
+    url: str = ""
+    secret: str = ""
+    /// Everything that started before this is here. Unix nanoseconds; 0 for nothing yet.
+    upto: u64 = 0
+}
+
+/// A gateway as the page sees it. Times are in milliseconds.
+@derive(std.Json, Eq) pub struct GateView {
+    name: str = ""
+    url: str = ""
+    /// `reading` its past, `connected` or `trouble`.
+    state: str = "reading"
+    /// What is wrong.
+    said: str = ""
+    upto: u64 = 0
+    /// Calls that were new since the start of the program.
+    fetched: u64 = 0
+}
+
+@derive(std.Json) pub struct NewGate { url: str = "", secret: str = "", name: str = "" }
+
+priv struct Contact { gate: Gate, said: str = "", caught_up: bool = false, fetched: u64 = 0 }
+
+pub struct Links { path: str, all: Vec<Contact>, noted: u64 = 0 }
+
+/// `gateways.json` is there but can't be understood.
+pub struct BadGates { path: str }
+
+/// An address as people paste it, as TraceBlood needs it.
+pub fn tidy_gate(url: str) -> str {
+    let u = url.trim()
+    if !u.is_empty() && !u.contains("://") { u = if u.starts_with("localhost") || u.starts_with("127.0.0.1") { "http://$u" } else { "https://$u" } }
+    u = u[0..u.find("/ui") ?? u.len()].clone()
+    while u.ends_with("/") { u = u[0..u.len() - 1].clone() }
+    if u.ends_with("/v1") { u = u[0..u.len() - 3].clone() }
+    u
+}
+
+/// The gateway `n` describes, given the names in use, or what is wrong with it.
+pub fn NewGate.checked(n: NewGate, taken: Vec<Gate>) -> Result<Gate, str> {
+    let url = tidy_gate(n.url)
+    if url.is_empty() { return .Err("say where the gateway is") }
+    if !safe_gate(url) { return .Err("the address must begin with https://, or the key could be read on the way. http:// works on this computer only") }
+    if host_of(url).is_empty() || url.contains(" ") || url.contains("?") || url.contains("#") || url.len() > 300 { return .Err("this is not an address") }
+    let secret = n.secret.trim()
+    if secret.is_empty() { return .Err("a key is needed that may see spend logs") }
+    if secret.len() > 500 || std.bytes.of_str(secret).any({ c => c <= 32 || c >= 127 }) { return .Err("this is not a key") }
+    // The same address again is a new key for it.
+    if taken.find({ g => g.url == url }) is .Some(old) { return .Ok(Gate { secret, ..old }) }
+    let name = n.name.trim()
+    if name.is_empty() { name = if taken.any({ g => g.name == "litellm" }) { host_of(url) } else { "litellm" } }
+    if name.len() > 60 || name.contains("/") { return .Err("a name has at most 60 letters and no /") }
+    if taken.any({ g => g.name == name }) { return .Err("there is already a gateway called $name") }
+    .Ok(Gate { name, url, secret })
+}
+
+pub fn Links.open(dir: str) -> Links needs { std.sys.Fs } fails { std.sys.IoError, BadGates } {
+    let path = "$dir/gateways.json"
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => "[]"
+        std.Malformed { .. } => fail BadGates { path }
+        _ => ?
+    }
+    let gates = try { std.json.decode<Vec<Gate>>(text)? } catch { _ => fail BadGates { path } }
+    Links { path, all: gates.map({ g => Contact { gate: g.clone() } }) }
+}
+
+priv fn Links.save(mut l: Links, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A new file gets mode 0600, and an old one keeps its own.
+    std.sys.Fs.write(l.path, std.bytes.of_str(std.json.encode(l.gates())))?
+    l.noted = now
+}
+
+pub fn Links.gates(l: Links) -> Vec<Gate> { l.all.map({ x => x.gate.clone() }) }
+
+pub fn Links.view(l: Links) -> Vec<GateView> {
+    l.all.map({ x => GateView {
+        name: x.gate.name.clone(), url: x.gate.url.clone(), said: x.said.clone(), upto: x.gate.upto / 1000000, fetched: x.fetched
+        state: if !x.said.is_empty() { "trouble" } else if x.caught_up { "connected" } else { "reading" }
+    } })
+}
+
+/// Adds the gateway, or gives the one at this address a new key.
+pub fn Links.put(mut l: Links, n: NewGate, now: u64) -> Result<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let g = match n.checked(l.gates()) { .Ok(g) => g, .Err(why) => return .Err(why) }
+    let name = g.name.clone()
+    let old = l.gates()
+    if l.all.find_index({ x => x.gate.name == name }) is .Some(i) { l.all[i] = Contact { gate: g } } else { l.all.push(Contact { gate: g }) }
+    try { l.save(now)? } catch {
+        e => {
+            l.all = old.map({ g => Contact { gate: g.clone() } })
+            fail e
+        }
+    }
+    .Ok(name)
+}
+
+pub fn Links.drop(mut l: Links, name: str, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    l.all.retain({ x => x.gate.name != name })
+    l.save(now)?
+}
+
+/// What came of asking `g`. Ignored if it was removed or changed meanwhile.
+pub fn Links.report(mut l: Links, g: Gate, r: Report, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = l.all.find_index({ x => x.gate.name == g.name && x.gate.secret == g.secret && x.gate.url == g.url }) ?? return
+    l.all[i].said = r.said.clone()
+    l.all[i].fetched += r.new
+    if r.upto > l.all[i].gate.upto { l.all[i].gate.upto = r.upto }
+    let first = r.caught_up && !l.all[i].caught_up
+    if r.caught_up { l.all[i].caught_up = true }
+    if first || now > l.noted + NOTE_EVERY { l.save(now)? }
+}
+
+pub struct Report { new: u64 = 0, upto: u64 = 0, said: str = "", caught_up: bool = false }
+
+pub shareable service Gates {
+    fn all() -> Vec<Gate>
+    fn view() -> Vec<GateView>
+    fn put(n: NewGate) -> Result<str, str> fails { std.sys.IoError }
+    fn drop(name: str) fails { std.sys.IoError }
+    fn report(g: Gate, r: Report)
+}
+
+priv fn put_in(mut l: Links, n: NewGate, now: u64) -> Result<Result<str, str>, std.sys.IoError> needs { std.sys.Fs } { try l.put(n, now) }
+priv fn drop_gate(mut l: Links, name: str, now: u64) -> Result<(), std.sys.IoError> needs { std.sys.Fs } { try l.drop(name, now) }
+priv fn report_in(mut l: Links, g: Gate, r: Report, now: u64) -> Result<(), std.sys.IoError> needs { std.sys.Fs } { try l.report(g, r, now) }
+
+priv fn open_links(dir: str) -> std.sync.Shared<std.sync.Mutex<Links>> needs { std.sys.Fs } fails { std.sys.IoError, BadGates } { std.sync.Shared.new_mutex<Links>(Links.open(dir)?) }
+priv fn close_links(move l: std.sync.Shared<std.sync.Mutex<Links>>) { std.sync.Shared.release_mutex(move l) }
+
+pub layer GatesOnDisk(dir: str): Gates needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BadGates } {
+    let links: std.sync.Shared<std.sync.Mutex<Links>> = open_links(dir)?
+    defer close_links(move links)
+
+    fn all() -> Vec<Gate> { std.sync.Shared.with_mutex(links, { mut l => l.gates() }) }
+    fn view() -> Vec<GateView> { std.sync.Shared.with_mutex(links, { mut l => l.view() }) }
+    fn put(n: NewGate) -> Result<str, str> fails { std.sys.IoError } {
+        let now = unix_now()
+        let r: Result<Result<str, str>, std.sys.IoError> = std.sync.Shared.with_mutex(links, { mut l => put_in(mut l, n, now) })
+        match r { .Ok(x) => x, .Err(e) => fail e }
+    }
+    fn drop(name: str) fails { std.sys.IoError } {
+        let now = unix_now()
+        let r: Result<(), std.sys.IoError> = std.sync.Shared.with_mutex(links, { mut l => drop_gate(mut l, name, now) })
+        r?
+    }
+    fn report(g: Gate, r: Report) {
+        let now = unix_now()
+        let done: Result<(), std.sys.IoError> = std.sync.Shared.with_mutex(links, { mut l => report_in(mut l, g, r, now) })
+        // Only how far we got is lost, and that is asked for again.
+        if done is .Err(e) { std.sys.Stdio.eprintln("traceblood: can't note progress: $e") }
+    }
+}
+
+/// Where to go on from, a little before where the last answer ended.
+pub fn Gate.from(g: Gate, now: u64) -> u64 { if g.upto == 0 { now.saturating_sub(PAST_DAYS * 86400 * SECOND) } else { std.num.min<u64>(g.upto, now).saturating_sub(OVERLAP) } }
+
+/// Asks `g` for everything since the last time, a piece at a time, so that a break loses little.
+priv fn catch_up(g: Gate) needs { Keeper, Gates, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let now = unix_now()
+    let parts = parts_of(g.from(now), now)
+    for i in 0..parts.len() {
+        // Removed or given another key while this went on.
+        if !Gates.all().any({ x => x.name == g.name && x.secret == g.secret && x.url == g.url }) { return }
+        let r = try {
+            Report { new: fetch_calls(g.url, g.name, g.secret, parts[i].0, parts[i].1)?, upto: parts[i].1, caught_up: i + 1 == parts.len() }
+        } catch { Trouble { say } => Report { said: say } }
+        let stuck = !r.said.is_empty()
+        Gates.report(g, r)
+        if stuck { return }
+        // Only looks whether to stop.
+        try { std.tasks.sleep(std.time.Duration { ns: 0 })? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+/// Asks every gateway, again and again, until the scope around it is cancelled.
+pub fn keep_asking() needs { Keeper, Gates, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let known: Vec<Gate> = []
+    let rest: u64 = 0
+    while true {
+        // A new gateway or key is tried at once, the others every ten seconds.
+        let gates = Gates.all()
+        for g in gates {
+            if rest == 0 || !known.any({ k => k.name == g.name && k.secret == g.secret && k.url == g.url }) { catch_up(g) }
+        }
+        known = move gates
+        rest = (rest + 1) % 10
+        try { std.tasks.sleep(std.time.Duration { ns: 1000000000 })? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}

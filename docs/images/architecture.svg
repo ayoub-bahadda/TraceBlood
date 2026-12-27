@@ -14,7 +14,7 @@
     <text x="792" y="80">Now</text><text x="792" y="170">Dashboards</text><text x="792" y="260">Requests</text>
   </g>
   <g fill="#8a8784" font-size="12">
-    <text x="40" y="102">traceblood run -- …</text><text x="40" y="192">callbacks: ["otel"]</text><text x="40" y="282">traceblood connect</text><text x="40" y="372">OTLP traces or JSON</text>
+    <text x="40" y="102">traceblood run -- …</text><text x="40" y="192">callbacks: ["otel"]</text><text x="40" y="282">address and key</text><text x="40" y="372">OTLP traces or JSON</text>
     <text x="412" y="115">drops prompts, answers, secrets</text><text x="412" y="195">synced before it says "received"</text><text x="412" y="275">no AI in it</text><text x="557" y="275">for charts</text><text x="412" y="355">pages are inside the program</text>
     <text x="792" y="102">map and cause</text><text x="792" y="192">cost and usage</text><text x="792" y="282">every detail</text>
   </g>

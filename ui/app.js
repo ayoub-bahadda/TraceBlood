@@ -114,8 +114,8 @@ function first() {
     return
   }
   const cmd = 'traceblood run -- python app.py'
-  $('head').replaceChildren(el('span', { className: 'stamp calm' }, 'waiting'), el('h1', {}, 'no requests yet. start a Python app like this:'),
-    el('pre', {}, cmd, ' ', el('button', { type: 'button', className: 'copy', onclick: (e) => { navigator.clipboard?.writeText(cmd); e.target.textContent = 'copied' } }, 'copy')), el('p', { className: 'soft' }, 'then use the app. what it does shows up here a few seconds later.'))
+  $('head').replaceChildren(el('span', { className: 'stamp calm' }, 'waiting'), el('h1', {}, 'nothing connected yet.'), el('p', {}, el('a', { className: 'go', href: '#/connect' }, 'connect LiteLLM')), el('p', { className: 'soft', style: 'margin-top:26px' }, 'or watch a Python app. start it like this:'),
+    el('pre', {}, cmd, ' ', el('button', { type: 'button', className: 'copy', onclick: (e) => { navigator.clipboard?.writeText(cmd); e.target.textContent = 'copied' } }, 'copy')), el('p', { className: 'gray' }, 'then use the app. what it does shows up here a few seconds later.'))
 }
 
 function show() {

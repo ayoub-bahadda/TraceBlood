@@ -9,9 +9,11 @@ Follows [Keep a Changelog](https://keepachangelog.com). Nothing has been release
 - `traceblood serve` keeps traces on disk and shows them as a live map, a list and a time line.
 - Incidents that name the cause of slow and failing requests, with evidence, what was ruled out, and how sure it is.
 - Dashboards with charts, rankings and lists that can be added, moved, resized and filtered.
-- AI usage from LiteLLM, sent by it or fetched with `traceblood connect`.
+- AI usage from LiteLLM, sent by it, or fetched after adding it on the connect page or with `traceblood connect`.
+- `traceblood` alone starts it and opens the page.
 - AI calls open with their tokens, cache, cost, timing and the tools used with them.
 
 ### Fixed
+- After the computer slept for more than 15 minutes, calls fetched from a gateway could be missing.
 - Trouble that pauses for a moment is one incident, not several.
 - AI calls fetched from a gateway were missing from the requests page.

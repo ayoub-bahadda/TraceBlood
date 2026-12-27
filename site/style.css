@@ -140,3 +140,9 @@ dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 
 .steps { margin: 18px 0 30px; } .about { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 26px 40px; font-size: 14px; }
 .records a { color: var(--white); text-decoration: underline; text-decoration-color: var(--gray); text-underline-offset: 3px; }
 @media (max-width: 720px) { .row.line { grid-template-columns: minmax(0, 1fr) 70px; } .row.line.call { grid-template-columns: minmax(0, 1fr) 62px 62px; } .row.line.call > :nth-child(3) { display: none; } }
+
+/* connect */
+.gate { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1.5fr) minmax(0, 1fr) auto; gap: 14px; align-items: end; margin-bottom: 12px; } .gate label { display: grid; gap: 6px; color: var(--gray); font-size: 13px; } .gate input { width: 100%; padding: 10px 12px; }
+.go { background: var(--red); color: #0a0a0a; font-weight: 700; text-transform: uppercase; padding: 9px 20px; } .go:hover { background: var(--hot); } .go:disabled { opacity: .5; cursor: default; }
+.way details { border: 0; margin-top: 10px; } .way details > p { margin-top: 12px; } .way pre { margin: 8px 0 0; } .way > .gray { margin-top: 10px; } #head .go { display: inline-block; margin-top: 18px; } .way summary { display: list-item; list-style: revert; cursor: pointer; color: var(--soft); padding: 2px 0; } .way summary:hover { color: var(--white); } .way > p { max-width: 90ch; } .source > button { justify-self: end; align-self: start; }
+@media (max-width: 720px) { .gate { grid-template-columns: minmax(0, 1fr); } .go { justify-self: start; } }

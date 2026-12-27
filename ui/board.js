@@ -292,21 +292,58 @@ function edit(i) {
 
 // ---------- connecting ----------
 
+const MASTER = `curl "$GATEWAY/user/new" -H "Authorization: Bearer $MASTER_KEY" -H 'Content-Type: application/json' \\
+  -d '{"user_id": "traceblood-viewer", "user_role": "proxy_admin_viewer", "auto_create_key": false}'
+curl "$GATEWAY/key/generate" -H "Authorization: Bearer $MASTER_KEY" -H 'Content-Type: application/json' \\
+  -d '{"user_id": "traceblood-viewer", "key_alias": "traceblood-readonly", "models": ["no-default-models"], "max_budget": 0, "allowed_routes": ["/spend/logs/v2"]}'`
+
 async function connect() {
-  const page = $('page'), body = el('div', {}), t = el('div', { className: 'tabs' }), seen = el('div', { id: 'seen' }), here = location.origin.replace('localhost', '127.0.0.1')
+  const page = $('page'), body = el('div', { className: 'way' }), t = el('div', { className: 'tabs' }), here = location.origin.replace('localhost', '127.0.0.1')
   const code = (text) => el('pre', {}, text, el('button', { type: 'button', className: 'copy', onclick: (e) => { navigator.clipboard?.writeText(text); e.target.textContent = 'copied' } }, 'copy'))
-  const ways = {
-    'LiteLLM on this computer': () => [el('p', {}, '1. in its config.yaml:'), code('litellm_settings:\n  callbacks: ["otel"]'), el('p', {}, '2. start it with:'), code(`OTEL_EXPORTER=http/protobuf \\\nOTEL_ENDPOINT=${here}/v1/traces \\\nlitellm --config config.yaml`), el('p', { className: 'gray' }, 'in Docker, write host.docker.internal instead of 127.0.0.1. every call after that shows up in a few seconds.')],
-    'LiteLLM elsewhere': () => [el('p', {}, 'a gateway in the cloud can\'t reach this computer, so TraceBlood asks it instead. keep this running:'), code(`export LITELLM_KEY=sk-…\ntraceblood connect --litellm https://your-gateway.example.com${location.port === '4318' ? '' : ' --to ' + here}`), el('p', { className: 'gray' }, 'the key must be allowed to see spend logs. use one that can only look, such as a key of a user with the role proxy_admin_viewer. it is never stored.')],
-    'a Python app': () => [code('traceblood run -- python app.py'), el('p', { className: 'gray' }, 'nothing in the app changes. its requests, databases and AI calls show up on the map and here.')],
-    'anything else': () => [el('p', {}, 'whatever sends OpenTelemetry traces over HTTP as protobuf:'), code(`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\nOTEL_EXPORTER_OTLP_ENDPOINT=${here}`), el('p', { className: 'gray' }, 'prompts and answers are dropped on arrival. only who, what, when, how much and what went wrong is kept.')],
+  const more = (title, ...kids) => el('details', {}, el('summary', {}, title), ...kids)
+  const gateway = () => {
+    const url = el('input', { name: 'url', placeholder: 'https://litellm.example.com', required: true, autocomplete: 'off', spellcheck: false }), secret = el('input', { name: 'secret', type: 'password', placeholder: 'sk-…', required: true, autocomplete: 'off' })
+    const name = el('input', { name: 'name', placeholder: 'litellm', maxLength: 60, autocomplete: 'off' }), said = el('p', { className: 'soft', role: 'status' }), go = el('button', { className: 'go' }, 'connect')
+    const add = async (e) => {
+      e.preventDefault(); go.disabled = true
+      try {
+        const as = await send('POST', '/api/gateways', { url: url.value, secret: secret.value, name: name.value })
+        secret.value = ''; said.className = 'soft'; said.textContent = `added ${as}. how it goes is below.`; await sources()
+      } catch (x) { said.className = 'hot'; said.textContent = x.message + '.' }
+      go.disabled = false
+    }
+    return [el('form', { className: 'gate', onsubmit: add }, el('label', {}, 'address', url), el('label', {}, 'key', secret), el('label', {}, 'name, if you like', name), go), said,
+      el('p', { className: 'gray' }, 'TraceBlood reads the last 30 days, then new calls every ten seconds. the key is kept in a file only you can read. it is never shown again, and only sent to this address.'),
+      more('which key?', el('p', { className: 'soft' }, 'one that may see spend logs. best is a key that can do nothing else. whoever runs the gateway can make one:'), code(MASTER)),
+      more('it runs on this computer', el('p', { className: 'soft' }, 'then it can send its calls itself, and TraceBlood can also say why the gateway got slow. do this instead of the form, or calls count twice. in its config.yaml:'), code('litellm_settings:\n  callbacks: ["otel"]'), el('p', { className: 'soft' }, 'and start it with:'), code(`OTEL_EXPORTER=http/protobuf \\\nOTEL_ENDPOINT=${here}/v1/traces \\\nlitellm --config config.yaml`), el('p', { className: 'gray' }, 'in Docker, write host.docker.internal instead of 127.0.0.1.'))]
   }
-  page.replaceChildren(el('h1', {}, 'connect'), t, body, el('h2', { style: 'margin:40px 0 10px' }, 'connected'), seen)
+  const ways = {
+    'LiteLLM': gateway,
+    'a Python app': () => [el('p', { className: 'soft' }, 'put this in front of the command that starts it:'), code(`traceblood run${location.port === '4318' ? '' : ' --to ' + here} -- python app.py`), el('p', { className: 'gray' }, 'nothing in the app changes. its requests, databases and AI calls show up on the map and here.')],
+    'anything else': () => [el('p', { className: 'soft' }, 'whatever sends OpenTelemetry traces over HTTP as protobuf:'), code(`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\nOTEL_EXPORTER_OTLP_ENDPOINT=${here}`), el('p', { className: 'gray' }, 'prompts and answers are dropped on arrival. only who, what, when, how much and what went wrong is kept.')],
+  }
+  page.replaceChildren(el('h1', {}, 'connect'), t, body, el('h2', { style: 'margin:44px 0 10px' }, 'connected'), el('div', { id: 'seen' }))
   tabs(t, Object.keys(ways), (i) => body.replaceChildren(...Object.values(ways)[i]()))
   await sources()
 }
+
+const HOW = {
+  reading: (g) => [`reading the past${g.upto ? ', at ' + when(g.upto) : ''}`, 'soft'],
+  connected: (g) => [`connected. asked ${span(g.upto, Date.now())} ago`, 'soft'],
+  trouble: (g) => [g.said + '. trying again', 'hot'],
+}
+
 async function sources() {
   if (!$('seen')) return
-  const list = await ask('/api/sources')
-  $('seen')?.replaceChildren(...(list.length ? list.map((s) => el('p', { className: 'source' }, el('span', { className: Date.now() - s.last < 60000 ? 'white' : 'gray' }, s.service), el('span', { className: 'gray' }, [s.requests ? some(s.requests, 'request') : '', s.calls ? some(s.calls, 'AI call') : ''].filter(Boolean).join(', ')), el('span', { className: 'gray' }, 'last ' + span(s.last, Date.now()) + ' ago'))) : [el('p', { className: 'soft' }, 'nothing yet. this page notices by itself.')]))
+  const [list, gates] = await Promise.all([ask('/api/sources'), ask('/api/gateways')])
+  const much = (s) => [s?.requests ? some(s.requests, 'request') : '', s?.calls ? some(s.calls, 'AI call') : ''].filter(Boolean).join(', ')
+  const drop = async (g) => { if (confirm(`Stop asking ${g.name}? Its key is deleted. The calls already here stay.`)) { await send('DELETE', '/api/gateways/' + encodeURIComponent(g.name)); await sources() } }
+  const rows = gates.map((g) => { const [say, how] = HOW[g.state](g), s = list.find((x) => x.service === g.name)
+    return el('p', { className: 'source' }, el('span', { className: 'white' }, g.name), el('span', {}, el('span', { className: how }, say), el('br'), el('span', { className: 'gray' }, [g.url, much(s)].filter(Boolean).join(', '))), el('button', { type: 'button', className: 'act', onclick: () => drop(g).catch(oops) }, 'remove')) })
+  rows.push(...list.filter((s) => !gates.some((g) => g.name === s.service)).map((s) => el('p', { className: 'source' }, el('span', { className: Date.now() - s.last < 60000 ? 'white' : 'gray' }, s.service), el('span', { className: 'gray' }, much(s)), el('span', { className: 'gray' }, 'last ' + span(s.last, Date.now()) + ' ago'))))
+  // Drawn only when something changed, so a button isn't replaced under the pointer.
+  const seen = $('seen'), now = rows.map((r) => r.textContent).join('\n')
+  if (!seen || seen.dataset.now === now) return
+  seen.dataset.now = now
+  seen.replaceChildren(...(rows.length ? rows : [el('p', { className: 'soft' }, 'nothing yet. this page notices by itself.')]))
 }

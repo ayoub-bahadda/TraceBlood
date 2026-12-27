@@ -19,6 +19,9 @@ priv const CALLS: u32 = 15
 priv const SOURCES: u32 = 16
 priv const BOARD_JS: u32 = 17
 priv const CALL: u32 = 18
+priv const GATES: u32 = 19
+priv const ADD_GATE: u32 = 20
+priv const DROP_GATE: u32 = 21
 
 pub const MAX_BODY: u64 = 16777216
 /// A small body can unpack to a huge one.
@@ -53,7 +56,7 @@ pub struct Wanted { service: str = "", only: str = "", limit: u64 = 100 }
 /// Something that sends data, and when it last did, in milliseconds.
 @derive(std.Json) pub struct Source { service: str, requests: u64, calls: u64, last: u64 }
 
-pub service Keeper {
+pub shareable service Keeper {
     fn take_calls(move calls: Vec<Fact>) -> Taken fails { kv.Error }
     fn call(id: str) -> Option<Called> fails { kv.Error }
     fn answer(source: str, ask: Ask) -> Answer
@@ -326,12 +329,20 @@ priv fn ingest_calls(req: http.Request) -> http.Response needs { Keeper } {
     try { http.Response.json(200, Keeper.take_calls(move calls)?) } catch { e => say(503, "can't store this now: $e").with_header("Retry-After", "2") }
 }
 
+/// Answers at once. Whether the gateway answers too shows up in the list.
+priv fn add_gate(req: http.Request) -> http.Response needs { Gates } {
+    let n = match body_of<NewGate>(req) { .Ok(n) => n, .Err(why) => return say(400, why) }
+    try {
+        match Gates.put(n)? { .Ok(name) => http.Response.json(200, name), .Err(why) => say(400, why) }
+    } catch { e => say(503, "can't store this now: $e") }
+}
+
 priv fn page(move body: str, kind: str) -> http.Response {
     http.Response.text(200, move body).with_content_type(kind).with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff")
         .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 }
 
-pub layer Web: http.App needs { Keeper } {
+pub layer Web: http.App needs { Keeper, Gates } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, "/v1/traces", SPANS)?
         b.add(.Get, "/api/state", STATE)?
@@ -345,6 +356,9 @@ pub layer Web: http.App needs { Keeper } {
         b.add(.Get, "/api/dashboards", BOARDS)?
         b.add(.Put, "/api/dashboards", SAVE)?
         b.add(.Delete, "/api/dashboards/{id}", DROP)?
+        b.add(.Get, "/api/gateways", GATES)?
+        b.add(.Post, "/api/gateways", ADD_GATE)?
+        b.add(.Delete, "/api/gateways/{name}", DROP_GATE)?
         b.add(.Get, "/", PAGE)?
         b.add(.Get, "/board.js", BOARD_JS)?
         b.add(.Get, "/app.js", APP_JS)?
@@ -381,6 +395,12 @@ pub layer Web: http.App needs { Keeper } {
             SAVE => save(req)
             DROP => try {
                 Keeper.drop_board(req.param(0) ?? "")?
+                http.Response.json(200, true)
+            } catch { e => say(503, "can't store this now: $e") }
+            GATES => http.Response.json(200, Gates.view())
+            ADD_GATE => add_gate(req)
+            DROP_GATE => try {
+                Gates.drop(req.param(0) ?? "")?
                 http.Response.json(200, true)
             } catch { e => say(503, "can't store this now: $e") }
             BOARD_JS => page(PAGE_BOARD_JS.clone(), "text/javascript; charset=utf-8")

@@ -15,7 +15,7 @@ shows why it thinks so. It is one program with nothing else to run, and the data
 - **Names the cause.** "payments 2.3.1 is broken. it replaced 2.3.0 just before", with the evidence and what was ruled out.
 - **Shows what AI costs.** Spending, tokens, speed, budgets and failures by person, team, key and model, on dashboards you can edit.
 - **Opens every AI call.** Cached tokens, the split of the cost, time to the first word, and the tools used with it.
-- **Needs no code changes.** One command in front of the one that starts your app. LiteLLM connects with a few lines.
+- **Needs no code changes.** One command in front of the one that starts your app. LiteLLM connects from the page, with an address and a key.
 - **Keeps no prompts.** Questions, answers, API keys and passwords are removed before anything is written.
 
 > [!WARNING]
@@ -32,10 +32,11 @@ You need the [Blood](https://blood-lang.org) toolchain, version 0.0.21, and a C 
 git clone https://github.com/ayoub-bahadda/TraceBlood.git
 cd TraceBlood
 make build
-build/traceblood serve
+build/traceblood
 ```
 
-Open <http://localhost:4318>, then start your app with TraceBlood in front:
+This opens <http://localhost:4318>. There, **connect** adds a LiteLLM by its address and a key. To watch a Python app,
+start it with TraceBlood in front:
 
 ```sh
 build/traceblood run -- python app.py
@@ -49,17 +50,14 @@ start, the app starts without it. Any program that sends OpenTelemetry traces ov
 
 ![The AI usage dashboard: cost, calls, tokens, failures, by model and person](docs/images/dashboard.webp)
 
-**LiteLLM on the same machine** sends its calls. Add `callbacks: ["otel"]` under `litellm_settings`, and start it with:
+**Anywhere:** open **connect**, paste the address and a key that may read spend logs. TraceBlood reads the last 30 days,
+then new calls every ten seconds, and goes on by itself after a restart.
+
+**On the same machine**, LiteLLM can also send its calls, and then TraceBlood can say why the gateway got slow. Add
+`callbacks: ["otel"]` under `litellm_settings`, and start it with:
 
 ```sh
 OTEL_EXPORTER=http/protobuf OTEL_ENDPOINT=http://127.0.0.1:4318/v1/traces litellm --config config.yaml
-```
-
-**LiteLLM anywhere else** is asked for its calls every ten seconds:
-
-```sh
-export LITELLM_KEY=sk-…        # a key that may read spend logs, and best nothing else
-build/traceblood connect --litellm https://your-gateway.example.com
 ```
 
 [docs/litellm.md](docs/litellm.md) has the details: a key that can only read, what is shown for a call, and what is stored.

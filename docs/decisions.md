@@ -23,7 +23,7 @@ Newest last. Each says what was chosen, and what would change our mind.
 13. **Dashboards are part of TraceBlood after all.** The plan left them out; they were asked for on 25 December 2026.
     They answer from small records of calls and requests in memory, not from traces.
 14. **A gateway in the cloud is asked, not told where we are.** TraceBlood listens on this computer only, and that
-    should stay so. Its key is read from the environment and never written down.
+    should stay so. Its key was read from the environment only; see 26.
 15. **An unknown price is not zero.** LiteLLM reports 0 for a model it has no price for.
 16. **A call counts once.** When an app and the gateway behind it both report it, the gateway's record stays: it
     knows the price, the team and the key.
@@ -42,3 +42,8 @@ Newest last. Each says what was chosen, and what would change our mind.
 24. **The tools of a question are shown with its call.** LiteLLM gives both the same session. On a real gateway the
     model took 0.8 s and a tool 9.3 s, which the call alone would have hidden.
 25. **The same trouble back within a minute is the same incident.**
+26. **Gateways are added on the page, so their keys are kept.** (27 Dec 2026) Connecting took a terminal, a second program
+    and a script. The key is in a file of its own that only the owner can read; the system's keychain would be better
+    and is different on every system. The page can set a key and never read one.
+27. **What a gateway has told us is remembered,** and asking goes on from there. Asking for the last 15 minutes missed
+    everything that happened while a laptop slept.

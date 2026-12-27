@@ -45,10 +45,11 @@ You need macOS on Apple silicon or Linux, a C compiler, and [Blood](https://bloo
 git clone https://github.com/ayoub-bahadda/TraceBlood.git
 cd TraceBlood
 make build
-build/traceblood serve
+build/traceblood
 ```
 
-Open <http://localhost:4318>. The page stays empty until something is connected.
+This opens <http://localhost:4318>. The page stays empty until something is connected. If it is already running, the
+same command only opens the page.
 
 ## 4. Connect your data
 
@@ -75,19 +76,15 @@ If LiteLLM runs in Docker, write `host.docker.internal` instead of `127.0.0.1`.
 
 ### LiteLLM in the cloud
 
-TraceBlood fetches the calls: first the last days, then new ones every ten seconds. The gateway needs its database.
-With `serve` running, in a second terminal:
-
-```sh
-export LITELLM_KEY=sk-…
-build/traceblood connect --litellm https://your-gateway.example.com
-```
+Open **connect**, paste the gateway's address and a key, and press the button. TraceBlood fetches the last 30 days, then
+new calls every ten seconds. The list below the form shows whether it works, and what is wrong if not. After a restart it
+goes on by itself from where it stopped. The gateway needs its database.
 
 Use a key that can only read the spend log, not the master key. [The LiteLLM guide](litellm.md) shows how to make one.
 
 ### A Python app
 
-Put TraceBlood in front of the usual command. It needs Python 3.10 or newer, and `serve` running:
+Put TraceBlood in front of the usual command. It needs Python 3.10 or newer, and TraceBlood running:
 
 ```sh
 build/traceblood run -- python app.py
@@ -196,11 +193,11 @@ addresses, and any field whose name suggests a password, cookie or other secret.
 | Topic | How it works |
 |---|---|
 | Place | `~/.traceblood/data`, on your machine. Not encrypted by TraceBlood |
-| Time kept | 7 days, or what `--keep` says |
+| Time kept | 30 days, or what `--keep` says |
 | Crash safety | "Received" is only answered once the data is on disk |
 | Access | Only from this machine, at `127.0.0.1`. Pages from other websites are refused |
 | Users | None. Whoever can use the machine can read the data |
-| Gateway key | Read from the environment and never written down. Sent only over HTTPS, or to this machine |
+| Gateway key | In `gateways.json` in the data folder. Only your user can read it, and it is not encrypted. Sent only to that gateway, over HTTPS or on this machine |
 
 Don't put TraceBlood behind a public address: it has no login. To delete everything, stop it and remove the data folder.
 
@@ -218,6 +215,7 @@ The pages use this API, and scripts on the same machine can too. Times in querie
 | `GET /api/traces/{id}` | One request with its steps |
 | `GET /api/query?source=calls&measure=cost&by=model&from=…&to=…` | What a panel shows. Filter with `is=field:value` |
 | `GET /api/records?source=calls&from=…&to=…&limit=…` | Single calls or requests |
+| `GET`, `POST /api/gateways`, `DELETE /api/gateways/{name}` | Connected gateways, without their keys |
 | `GET /api/sources` | What is connected, and when it last sent something |
 | `GET`, `PUT /api/dashboards`, `DELETE /api/dashboards/{id}` | Saved dashboards |
 
@@ -239,9 +237,10 @@ Set `priced` to `true` when the cost is known. Without it, the call is counted a
 
 | Command | Option | Meaning | Default |
 |---|---|---|---|
+| no command | | Start, and open the page | |
 | `serve` | `--port` | Port to listen on | 4318 |
 | | `--data` | Data folder | `~/.traceblood/data` |
-| | `--keep` | Days to keep data | 7 |
+| | `--keep` | Days to keep data | 30 |
 | | `--now` | Seconds that count as now | 30 |
 | | `--before` | Seconds before that which count as normal | 900 |
 | `run` | `--name` | Name of the service | name of the folder |
@@ -249,10 +248,9 @@ Set `priced` to `true` when the cost is known. Without it, the call is counted a
 | | `--to` | Where TraceBlood listens | `http://127.0.0.1:4318` |
 | `connect` | `--litellm` | Address of the gateway | required |
 | | `--name` | What to call the gateway | `litellm` |
-| | `--days` | How many days back to begin | 7 |
 | | `--to` | Where TraceBlood listens | `http://127.0.0.1:4318` |
 
-To see 30 days on a dashboard, start `serve` with `--keep 30` and `connect` with `--days 30`.
+`connect` does the same as the page of that name, for scripts. It takes the key from the variable `LITELLM_KEY`.
 
 ## 10. When something is wrong
 
@@ -262,7 +260,7 @@ To see 30 days on a dashboard, start `serve` with `--keep 30` and `connect` with
 | "another traceblood is using …" | It already runs. Stop it, or give this one its own `--data` |
 | "LiteLLM refused the key" | The key may not read spend logs. Make one as in [the LiteLLM guide](litellm.md) |
 | "there is no spend log at this address" | The address is wrong, or this LiteLLM has no database |
-| "can't reach …" | Check the network and the address |
+| "can't reach it" | Check the network and the address. It keeps trying |
 | No calls appear | Look at the **connect** page: it lists each source and when it last sent something |
 | Calls appear twice | The gateway is connected in both ways. Keep one |
 | Calls have no known price | LiteLLM has no price for that model. Add one in LiteLLM |
@@ -317,6 +315,7 @@ compiled into one file.
 | `src/fact.blood` | Answers what dashboards ask |
 | `src/store.blood` | Keeps everything on disk |
 | `src/connect.blood` | Fetches calls from LiteLLM |
+| `src/gates.blood` | Remembers connected gateways and keeps asking them |
 | `src/server.blood` | Web server and API |
 | `ui/` | The pages |
 

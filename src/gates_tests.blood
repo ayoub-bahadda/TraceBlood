@@ -1,0 +1,87 @@
+namespace traceblood
+
+priv const DAY: u64 = 86400000000000
+priv const NOW: u64 = 1798223369000000000
+
+test "an address is taken as people paste it" {
+    for x in ["https://g.example.com", " https://g.example.com/ ", "g.example.com", "https://g.example.com/v1/", "https://g.example.com/ui/?page=logs"] { assert tidy_gate(x) == "https://g.example.com" }
+    assert tidy_gate("localhost:4000/") == "http://localhost:4000" && tidy_gate("https://a.b/llm/") == "https://a.b/llm" && tidy_gate("  ") == ""
+}
+
+test "a gateway that can't work is refused with a reason" {
+    let bad: Vec<NewGate> = [
+        NewGate { secret: "sk-1" }, NewGate { url: "g.example.com" }, NewGate { url: "http://g.example.com", secret: "sk-1" }, NewGate { url: "https://", secret: "sk-1" }
+        NewGate { url: "g.example.com", secret: "sk 1" }, NewGate { url: "g.example.com", secret: "sk-\n1" }, NewGate { url: "g.example.com", secret: "sk-1", name: "a/b" }, NewGate { url: "g.example.com/a b", secret: "sk-1" }
+    ]
+    for n in bad { assert n.checked([]).is_err() }
+}
+
+test "gateways survive a restart, and their keys are never shown" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let l = Links.open("/data")?
+        assert l.gates().is_empty()
+        assert l.put(NewGate { url: "one.example.com", secret: "sk-one" }, NOW)? == .Ok("litellm")
+        assert l.put(NewGate { url: "two.example.com", secret: "sk-two" }, NOW)? == .Ok("two.example.com")
+        assert l.put(NewGate { url: "three.example.com", secret: "sk-3", name: "litellm" }, NOW)?.is_err()
+        let again = Links.open("/data")?
+        assert again.gates() == l.gates() && again.gates().len() == 2
+        assert !std.json.encode(again.view()).contains("sk-")
+        again.drop("litellm", NOW)?
+        assert Links.open("/data")?.gates().map({ g => g.name.clone() }) == ["two.example.com"]
+    }
+}
+
+test "a new key for the same address keeps its name and how far it got" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let l = Links.open("/data")?
+        let _ = l.put(NewGate { url: "one.example.com", secret: "old", name: "prod" }, NOW)?
+        let old = l.gates()[0].clone()
+        l.report(old, Report { new: 3, upto: NOW, caught_up: true }, NOW)?
+        assert l.put(NewGate { url: "https://one.example.com/", secret: "new" }, NOW)? == .Ok("prod")
+        assert l.gates() == [Gate { name: "prod", url: "https://one.example.com", secret: "new", upto: NOW }]
+        // An answer to the old key says nothing about the new one.
+        l.report(old, Report { said: "refused" }, NOW)?
+        assert l.view()[0].said == "" && l.view()[0].state == "reading"
+    }
+}
+
+test "after a break it goes on where it stopped, however long ago that was" {
+    assert Gate {}.from(NOW) == NOW - 30 * DAY
+    let g = Gate { upto: NOW - 3 * DAY }
+    assert g.from(NOW) < NOW - 3 * DAY && parts_of(g.from(NOW), NOW).len() == 13
+    assert Gate { upto: NOW + DAY }.from(NOW) < NOW
+}
+
+test "trouble is shown and doesn't move it on" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let l = Links.open("/data")?
+        let _ = l.put(NewGate { url: "one.example.com", secret: "k" }, NOW)?
+        let g = l.gates()[0].clone()
+        l.report(g, Report { new: 5, upto: NOW - DAY }, NOW)?
+        assert l.view()[0].state == "reading"
+        l.report(g, Report { said: "refused" }, NOW)?
+        assert l.view()[0].state == "trouble" && l.view()[0].said == "refused" && l.view()[0].upto == (NOW - DAY) / 1000000
+        l.report(g, Report { new: 1, upto: NOW, caught_up: true }, NOW)?
+        assert l.view()[0] == GateView { name: "litellm", url: "https://one.example.com", state: "connected", upto: NOW / 1000000, fetched: 6 }
+        // Written down as soon as it caught up.
+        assert Links.open("/data")?.gates()[0].upto == NOW
+    }
+}
+
+test "a damaged file is left alone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/gateways.json", std.bytes.of_str("[{"))?
+        let failed = try {
+            let _ = Links.open("/data")?
+            false
+        } catch {
+            BadGates { .. } => true
+            _ => ?
+        }
+        assert failed && std.sys.Fs.read_text("/data/gateways.json")? == "[{"
+    }
+}

@@ -8,15 +8,16 @@ priv const PORT: u16 = 4318
 
 priv const HELP: str = r#"traceblood: what broke, and why
 
-  traceblood serve [options]            collect traces, and show them at http://localhost:4318
+  traceblood                            start, and open http://localhost:4318
+  traceblood serve [options]            start without opening anything
   traceblood run [options] -- COMMAND   start a Python app so that it sends its traces
-  traceblood connect --litellm URL      fetch the AI calls of a LiteLLM somewhere else
+  traceblood connect --litellm URL      add a LiteLLM, as the connect page does
   traceblood version
 
 serve
   --port N        listen here (4318)
   --data DIR      keep traces here (~/.traceblood/data)
-  --keep DAYS     delete older ones (7)
+  --keep DAYS     delete older ones (30)
   --now SECONDS   how much of the latest time counts as now (30)
   --before SECONDS  how much before that counts as normal (900)
 
@@ -27,7 +28,6 @@ run
 
 connect           needs a key that may see spend logs, in the variable LITELLM_KEY
   --name NAME     what to call this gateway (litellm)
-  --days N        how far back to begin (7)
   --to URL        where TraceBlood listens (http://127.0.0.1:4318)
 "#
 
@@ -62,24 +62,62 @@ priv fn home() -> str needs { std.sys.Env } fails { Stop } {
     std.sys.Env.var("HOME") ?? fail Stop { message: "HOME is not set, so say where to keep data with --data" }
 }
 
-priv fn serve(args: Vec<str>) needs { std.sys.Host } fails { Stop } {
+/// Shows `url` in the browser, if there is a screen. Doesn't wait for it.
+priv fn show(url: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "if [ \"$$(uname)\" = Darwin ]; then open \"$$1\"; elif [ -n \"$$DISPLAY$$WAYLAND_DISPLAY\" ]; then xdg-open \"$$1\"; fi >/dev/null 2>&1 &", "traceblood", url.clone()]
+    cmd.timeout_ns = 5000000000
+    // The address is printed too, so nothing is lost without a browser.
+    let _ = std.sys.Process.run_status(cmd) ?? return
+}
+
+/// Whether a TraceBlood answers at `url`.
+priv fn running(url: str) -> bool needs { std.sys.Host } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let got = http.Client.execute(http.ClientRequest.get("$url/api/gateways")) ?? return false
+        got.status == 200 && (std.bytes.to_str(got.body) ?? "").starts_with("[")
+    }
+}
+
+/// Hands a gateway to the TraceBlood at `to`.
+priv fn add_gateway(to: str, n: NewGate) -> str needs { std.sys.Host } fails { Stop } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let got = try { http.Client.execute(http.ClientRequest.post("$to/api/gateways").with_json(n))? } catch { _ => fail Stop { message: "TraceBlood is not running at $to. start it with: traceblood" } }
+        let text = std.bytes.to_str(got.body) ?? ""
+        if got.status != 200 { fail Stop { message: "it was not added: $text" } }
+        std.json.decode<str>(text) ?? ""
+    }
+}
+
+priv fn serve(args: Vec<str>, open: bool) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
     let (o, rest) = options(args, ["port", "data", "keep", "now", "before"])?
     if !rest.is_empty() { fail Stop { message: "serve takes no \"${rest[0]}\"" } }
     let port = number(o, "port", PORT.to_u64(), 1, 65535)?.to_u16()
     let window = Window { now: number(o, "now", 30, 5, 3600)?, before: number(o, "before", 900, 20, 86400)? }
-    let keep = number(o, "keep", 7, 1, 3650)? * 86400
+    let keep = number(o, "keep", 30, 1, 3650)? * 86400
+    if open && running("http://127.0.0.1:$port") {
+        std.sys.Stdio.eprintln("traceblood is already running at http://localhost:$port")
+        show("http://localhost:$port")
+        return
+    }
     let dir = if o.lookup("data") is .Some(d) { d } else { "${home()?}/.traceblood/data" }
     try {
         std.sys.Fs.make_dir_all(dir)?
-        provide { KeepOnDisk(dir, window), Web } {
+        provide { KeepOnDisk(dir, window), GatesOnDisk(dir), Web, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             let listener = http.listen(port)?
             defer std.sys.Net.close_quiet(move listener)
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer signals.close() ?? ()
             std.sys.Stdio.eprintln("traceblood $VERSION is listening. open http://localhost:$port\ntraces are kept in $dir")
-            http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(1000), config: http.Config { max_body: MAX_BODY } }, { _ => if Keeper.tick(keep) { .Continue } else { .Stop } })?
+            if open { show("http://localhost:$port") }
+            scope {
+                let asking = fork { keep_asking() }
+                defer std.tasks.Task.cancel(move asking)
+                http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(1000), config: http.Config { max_body: MAX_BODY } }, { _ => if Keeper.tick(keep) { .Continue } else { .Stop } })?
+            }
         }
     } catch {
+        BadGates { path } => fail Stop { message: "$path is damaged. nothing was changed. remove it to add your gateways again" }
         kv.Error.Locked => fail Stop { message: "another traceblood is using $dir" }
         std.sys.IoError { path, kind } => fail Stop { message: "can't start: $kind $path (is port $port in use?)" }
         kv.Error.Corrupt => fail Stop { message: "the data in $dir is damaged. nothing was changed" }
@@ -89,12 +127,13 @@ priv fn serve(args: Vec<str>) needs { std.sys.Host } fails { Stop } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        let mode = if args.is_empty() { "help" } else { args[0].clone() }
+        let mode = if args.is_empty() { "" } else { args[0].clone() }
         try {
             match mode {
-                "serve" => serve(args)?
+                "" => serve([], true)?
+                "serve" => serve(args, false)?
                 "run" => {
                     let (o, cmd) = options(args, ["name", "version", "to"])?
                     if cmd.is_empty() { fail Stop { message: "say what to run: traceblood run -- python app.py" } }
@@ -102,15 +141,14 @@ pub fn main() -> u8 {
                     fail Stop { message: "can't start ${cmd[0]}: ${if why == -2 { "there is no such program" } else { "error ${-why}" }}" }
                 }
                 "connect" => {
-                    let (o, rest) = options(args, ["litellm", "name", "days", "to"])?
+                    let (o, rest) = options(args, ["litellm", "name", "to"])?
                     if !rest.is_empty() { fail Stop { message: "connect takes no \"${rest[0]}\"" } }
-                    let gate = o.lookup("litellm") ?? ""
-                    while gate.ends_with("/") { gate = gate[0..gate.len() - 1].clone() }
-                    if !safe_gate(gate) { fail Stop { message: "say where LiteLLM is: --litellm https://… (http only on this computer, or its key could be read on the way)" } }
                     let secret = std.sys.Env.var("LITELLM_KEY") ?? ""
                     if secret.is_empty() { fail Stop { message: "put a key that may see spend logs in the variable LITELLM_KEY" } }
-                    let why = keep_up(gate, o.lookup("name") ?? "litellm", secret, o.lookup("to") ?? "http://127.0.0.1:$PORT", number(o, "days", 7, 0, 365)?)
-                    fail Stop { message: why }
+                    let to = o.lookup("to") ?? "http://127.0.0.1:$PORT"
+                    if !safe_gate(to) { fail Stop { message: "--to must be https://, or http:// on this computer" } }
+                    let name = add_gateway(to, NewGate { url: o.lookup("litellm") ?? "", secret, name: o.lookup("name") ?? "" })?
+                    std.sys.Stdio.eprintln("traceblood: added $name. how it goes is on the connect page: $to/#/connect")
                 }
                 "version" | "--version" => std.sys.Stdio.eprintln("traceblood $VERSION")
                 "help" | "--help" | "-h" => std.sys.Stdio.eprintln(HELP)
