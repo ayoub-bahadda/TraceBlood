@@ -39,14 +39,15 @@ step shows its model, tokens, cost and duration, and the tools LiteLLM ran for i
 
 ## 3. Install
 
-You need macOS on Apple silicon or Linux, a C compiler, and [Blood](https://blood-lang.org) 0.0.21.
+You need macOS on Apple silicon, or Linux from about 2022 on.
 
 ```sh
-git clone https://github.com/ayoub-bahadda/TraceBlood.git
-cd TraceBlood
-make build
-build/traceblood
+curl -fsSL https://raw.githubusercontent.com/ayoub-bahadda/TraceBlood/main/install.sh | sh
+traceblood
 ```
+
+The program goes to `~/.local/bin`. The same command updates it. [Contributing](../CONTRIBUTING.md) says how to build it
+yourself.
 
 This opens <http://localhost:4318>. The page stays empty until something is connected. If it is already running, the
 same command only opens the page.
@@ -87,8 +88,8 @@ Use a key that can only read the spend log, not the master key. [The LiteLLM gui
 Put TraceBlood in front of the usual command. It needs Python 3.10 or newer, and TraceBlood running:
 
 ```sh
-build/traceblood run -- python app.py
-build/traceblood run --name shop -- python -m uvicorn app:app
+traceblood run -- python app.py
+traceblood run --name shop -- python -m uvicorn app:app
 ```
 
 The first time, it downloads OpenTelemetry into `~/.traceblood/python`. The app and its packages are not changed. If

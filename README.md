@@ -22,25 +22,29 @@ shows why it thinks so. It is one program with nothing else to run, and the data
 > **Early.** Don't rely on it for anything that matters yet. It listens on this machine only and has no users or
 > passwords. It is written in [Blood](https://blood-lang.org), which is itself pre-alpha.
 
-![A slow database: the map shows the clot, and the page says why](docs/images/incident.webp)
+[![The film: red blood cells queue behind a clot. "then one gets stuck."](docs/images/film.webp)](https://github.com/ayoub-bahadda/TraceBlood/releases/download/v0.1.0/traceblood-film.mp4)
+
+<p align="center"><a href="https://github.com/ayoub-bahadda/TraceBlood/releases/download/v0.1.0/traceblood-film.mp4">The film</a>, 29 seconds with music. Written in Blood too, with <a href="https://github.com/anomalyco/bloodshot">Bloodshot</a>.</p>
 
 ## Quick start
 
-You need the [Blood](https://blood-lang.org) toolchain, version 0.0.21, and a C compiler. macOS on Apple silicon or Linux.
+macOS on Apple silicon, or Linux from about 2022 on:
 
 ```sh
-git clone https://github.com/ayoub-bahadda/TraceBlood.git
-cd TraceBlood
-make build
-build/traceblood
+curl -fsSL https://raw.githubusercontent.com/ayoub-bahadda/TraceBlood/main/install.sh | sh
+traceblood
 ```
 
 This opens <http://localhost:4318>. There, **connect** adds a LiteLLM by its address and a key. To watch a Python app,
 start it with TraceBlood in front:
 
 ```sh
-build/traceblood run -- python app.py
+traceblood run -- python app.py
 ```
+
+`traceblood login on` starts it at every login. To build it yourself, see [Contributing](CONTRIBUTING.md).
+
+![A slow database: the map shows the clot, and the page says why](docs/images/incident.webp)
 
 No app at hand? Use [`examples/app.py`](examples/app.py). `run` works with Python 3.10 or newer. The first time, it
 fetches OpenTelemetry into `~/.traceblood/python`; your app and its packages are not changed. If tracing can't

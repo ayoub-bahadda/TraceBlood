@@ -4,9 +4,11 @@ Thanks for helping. Keep changes small, with one topic per pull request.
 
 ## Setup
 
-Install [Blood](https://blood-lang.org) at the version pinned in `package.blood`, then:
+You need a C compiler, and [Blood](https://blood-lang.org) at the version pinned in `package.blood`. Then:
 
 ```sh
+git clone https://github.com/ayoub-bahadda/TraceBlood.git
+cd TraceBlood
 make check test build
 ```
 

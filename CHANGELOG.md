@@ -1,8 +1,12 @@
 # Changelog
 
-Follows [Keep a Changelog](https://keepachangelog.com). Nothing has been released yet.
+Follows [Keep a Changelog](https://keepachangelog.com).
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-27
+
+The first release. Early: for one person on one machine, and not for anything that matters yet.
 
 ### Added
 - `traceblood run` traces a Python app without changing it.
