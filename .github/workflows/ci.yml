@@ -29,7 +29,7 @@ jobs:
         run: |
           for f in ui/*.js site/*.js; do node --check "$f"; done
           python3 -m compileall -q lab examples
-          for f in tools/*.sh lab/*.sh lab/*/*.sh; do sh -n "$f"; done
+          for f in install.sh tools/*.sh lab/*/*.sh; do sh -n "$f"; done
 
       - name: Check, lint, test and build
         run: make linux

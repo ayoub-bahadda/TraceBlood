@@ -1,0 +1,64 @@
+# Builds the programs and puts them in a release. Push a tag such as v0.1.0 that matches package.blood.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.kind }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - { kind: linux-x86_64, runner: ubuntu-24.04 }
+          - { kind: linux-arm64, runner: ubuntu-24.04-arm }
+          - { kind: macos-arm64, runner: macos-15 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The tag is the version
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+          test "v$version" = "$GITHUB_REF_NAME"
+          grep -q "VERSION: str = \"$version\"" src/main.blood
+
+      - name: Build for Linux
+        if: runner.os == 'Linux'
+        run: make linux && mkdir -p build && cp build/linux/traceblood build/traceblood
+
+      - name: Build for macOS
+        if: runner.os == 'macOS'
+        run: |
+          version=$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' package.blood)
+          curl -fsSL --retry 6 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o install-blood.sh
+          sh install-blood.sh --version "$version"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+          make check test build
+
+      - run: make pack KIND=${{ matrix.kind }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.kind }}
+          path: build/traceblood-*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with: { path: files, merge-multiple: true }
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          (cd files && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          notes=$(awk -v v="${GITHUB_REF_NAME#v}" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md)
+          gh release create "$GITHUB_REF_NAME" files/* --title "TraceBlood $GITHUB_REF_NAME" --notes "$notes"

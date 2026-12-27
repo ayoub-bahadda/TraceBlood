@@ -11,6 +11,7 @@ Follows [Keep a Changelog](https://keepachangelog.com). Nothing has been release
 - Dashboards with charts, rankings and lists that can be added, moved, resized and filtered.
 - AI usage from LiteLLM, sent by it, or fetched after adding it on the connect page or with `traceblood connect`.
 - `traceblood` alone starts it and opens the page.
+- `traceblood login on` starts it at every login, on macOS and Linux with systemd.
 - AI calls open with their tokens, cache, cost, timing and the tools used with them.
 
 ### Fixed

@@ -246,6 +246,7 @@ Set `priced` to `true` when the cost is known. Without it, the call is counted a
 | `run` | `--name` | Name of the service | name of the folder |
 | | `--version` | Version of the service | from git |
 | | `--to` | Where TraceBlood listens | `http://127.0.0.1:4318` |
+| `login on` | those of `serve` | Start now and at every login. `login off` ends it | |
 | `connect` | `--litellm` | Address of the gateway | required |
 | | `--name` | What to call the gateway | `litellm` |
 | | `--to` | Where TraceBlood listens | `http://127.0.0.1:4318` |

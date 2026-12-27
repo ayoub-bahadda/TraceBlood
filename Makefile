@@ -1,7 +1,7 @@
 # TraceBlood. Needs the Blood toolchain in package.blood and a C compiler.
 BLOOD ?= blood
 
-.PHONY: all check test build linux shop score crash load ai many
+.PHONY: all check test build pack linux shop score crash load ai many
 all: check test build
 
 check: src/assets.blood
@@ -15,8 +15,12 @@ build: src/assets.blood
 	@mkdir -p build
 	$(BLOOD) build traceblood.main --release -o build/traceblood
 
-src/assets.blood: ui/index.html ui/app.js ui/board.js site/organ.js site/style.css site/mark.svg tools/python.sh tools/assets.sh
+src/assets.blood: ui/index.html ui/app.js ui/board.js site/organ.js site/style.css site/mark.svg tools/python.sh tools/login.sh tools/assets.sh
 	tools/assets.sh && touch $@
+
+# What install.sh downloads. KIND is linux-x86_64, linux-arm64 or macos-arm64.
+pack:
+	tar -czf build/traceblood-$(KIND).tar.gz -C build traceblood -C .. LICENSE
 
 # A Linux program, built and tested in Docker.
 linux:

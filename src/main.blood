@@ -12,6 +12,7 @@ priv const HELP: str = r#"traceblood: what broke, and why
   traceblood serve [options]            start without opening anything
   traceblood run [options] -- COMMAND   start a Python app so that it sends its traces
   traceblood connect --litellm URL      add a LiteLLM, as the connect page does
+  traceblood login on [serve options]   start at every login; `login off` ends that
   traceblood version
 
 serve
@@ -31,11 +32,13 @@ connect           needs a key that may see spend logs, in the variable LITELLM_K
   --to URL        where TraceBlood listens (http://127.0.0.1:4318)
 "#
 
+priv const SERVE_OPTIONS: [str; 5] = ["port", "data", "keep", "now", "before"]
+
 /// Why the program can't go on. Printed, with exit status 2.
 priv struct Stop { message: str }
 
 /// Options as `--name value`, up to `--` or the first word without dashes; the rest is returned.
-priv fn options(args: Vec<str>, known: Vec<str>) -> (Map<str, str>, Vec<str>) fails { Stop } {
+priv fn options(args: Vec<str>, known: [str]) -> (Map<str, str>, Vec<str>) fails { Stop } {
     let out = Map.new<str, str>()
     let i: u64 = 1
     while i < args.len() {
@@ -43,7 +46,7 @@ priv fn options(args: Vec<str>, known: Vec<str>) -> (Map<str, str>, Vec<str>) fa
         if a == "--" { return (move out, args.slice(i + 1, args.len())) }
         if !a.starts_with("--") { return (move out, args.slice(i, args.len())) }
         let name = a[2..a.len()].clone()
-        if !known.contains(name) { fail Stop { message: "there is no option $a. try: traceblood help" } }
+        if !known.any({ k => k == name }) { fail Stop { message: "there is no option $a. try: traceblood help" } }
         if i + 1 >= args.len() { fail Stop { message: "$a needs a value" } }
         out.insert(move name, args[i + 1].clone())
         i += 2
@@ -71,6 +74,16 @@ priv fn show(url: str) needs { std.sys.Process } {
     let _ = std.sys.Process.run_status(cmd) ?? return
 }
 
+/// Turns starting at login `on` or `off`.
+priv fn at_login(how: str, given: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", LOGIN_SH, "traceblood", how.clone(), try { std.sys.Process.self_path()? } catch { _ => fail Stop { message: "can't find this program's own place" } }]
+    for a in given { cmd.args.push(a.clone()) }
+    cmd.stderr = .Inherit
+    let done = try { std.sys.Process.run_status(cmd)? } catch { e => fail Stop { message: "can't run /bin/sh: $e" } }
+    if done.status != (.Code { code: 0 }) { fail Stop { message: "nothing was changed" } }
+}
+
 /// Whether a TraceBlood answers at `url`.
 priv fn running(url: str) -> bool needs { std.sys.Host } {
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
@@ -90,7 +103,7 @@ priv fn add_gateway(to: str, n: NewGate) -> str needs { std.sys.Host } fails { S
 }
 
 priv fn serve(args: Vec<str>, open: bool) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
-    let (o, rest) = options(args, ["port", "data", "keep", "now", "before"])?
+    let (o, rest) = options(args, SERVE_OPTIONS)?
     if !rest.is_empty() { fail Stop { message: "serve takes no \"${rest[0]}\"" } }
     let port = number(o, "port", PORT.to_u64(), 1, 65535)?.to_u16()
     let window = Window { now: number(o, "now", 30, 5, 3600)?, before: number(o, "before", 900, 20, 86400)? }
@@ -149,6 +162,17 @@ pub fn main() -> u8 {
                     if !safe_gate(to) { fail Stop { message: "--to must be https://, or http:// on this computer" } }
                     let name = add_gateway(to, NewGate { url: o.lookup("litellm") ?? "", secret, name: o.lookup("name") ?? "" })?
                     std.sys.Stdio.eprintln("traceblood: added $name. how it goes is on the connect page: $to/#/connect")
+                }
+                "login" => {
+                    let how = if args.len() > 1 { args[1].clone() } else { "" }
+                    if how != "on" && how != "off" { fail Stop { message: "say: traceblood login on, or: traceblood login off" } }
+                    let given = args.slice(2, args.len())
+                    // Refused here rather than at the next login. The first is where a command would be.
+                    let as_serve: Vec<str> = ["serve"]
+                    for a in given { as_serve.push(a.clone()) }
+                    let (_, rest) = options(as_serve, SERVE_OPTIONS)?
+                    if !rest.is_empty() || (how == "off" && !given.is_empty()) { fail Stop { message: "login takes only the options of serve" } }
+                    at_login(how, given)?
                 }
                 "version" | "--version" => std.sys.Stdio.eprintln("traceblood $VERSION")
                 "help" | "--help" | "-h" => std.sys.Stdio.eprintln(HELP)
