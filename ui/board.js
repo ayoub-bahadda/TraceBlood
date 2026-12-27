@@ -319,7 +319,7 @@ async function connect() {
   }
   const ways = {
     'LiteLLM': gateway,
-    'a Python app': () => [el('p', { className: 'soft' }, 'put this in front of the command that starts it:'), code(`traceblood run${location.port === '4318' ? '' : ' --to ' + here} -- python app.py`), el('p', { className: 'gray' }, 'nothing in the app changes. its requests, databases and AI calls show up on the map and here.')],
+    'a Python app': () => [el('p', { className: 'soft' }, 'put this in front of the command that starts it:'), code(`traceblood run${location.port === '4318' ? '' : ' --to ' + here} -- python app.py`), el('p', { className: 'gray' }, 'nothing in the app changes. its requests, databases and AI calls show up on the map and here. AI calls are seen when the app uses the libraries of OpenAI or Anthropic. their cost is only known through LiteLLM.')],
     'anything else': () => [el('p', { className: 'soft' }, 'whatever sends OpenTelemetry traces over HTTP as protobuf:'), code(`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\nOTEL_EXPORTER_OTLP_ENDPOINT=${here}`), el('p', { className: 'gray' }, 'prompts and answers are dropped on arrival. only who, what, when, how much and what went wrong is kept.')],
   }
   page.replaceChildren(el('h1', {}, 'connect'), t, body, el('h2', { style: 'margin:44px 0 10px' }, 'connected'), el('div', { id: 'seen' }))

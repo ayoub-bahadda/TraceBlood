@@ -15,6 +15,7 @@ Follows [Keep a Changelog](https://keepachangelog.com). Nothing has been release
 - AI calls open with their tokens, cache, cost, timing and the tools used with them.
 
 ### Fixed
+- Calls made with the OpenAI library in a Python app arrive as AI calls again. A newer helper package had broken its tracer.
 - After the computer slept for more than 15 minutes, calls fetched from a gateway could be missing.
 - Trouble that pauses for a moment is one incident, not several.
 - AI calls fetched from a gateway were missing from the requests page.

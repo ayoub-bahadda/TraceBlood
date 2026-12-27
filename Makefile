@@ -1,7 +1,7 @@
 # TraceBlood. Needs the Blood toolchain in package.blood and a C compiler.
 BLOOD ?= blood
 
-.PHONY: all check test build pack linux shop score crash load ai many
+.PHONY: all check test build pack linux shop score crash load ai many sdks
 all: check test build
 
 check: src/assets.blood
@@ -37,6 +37,9 @@ load:
 	python3 lab/load.py
 many:
 	python3 lab/many.py
+# The OpenAI and Anthropic libraries, traced. Needs TraceBlood running, and uv.
+sdks:
+	uv run --python 3.12 --with openai --with anthropic build/traceblood run --name sdks -- python lab/sdks.py
 # LiteLLM with a pretend provider and people using it.
 ai:
 	lab/ai/ai.sh

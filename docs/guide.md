@@ -94,6 +94,9 @@ build/traceblood run --name shop -- python -m uvicorn app:app
 The first time, it downloads OpenTelemetry into `~/.traceblood/python`. The app and its packages are not changed. If
 tracing can't start, the app starts without it.
 
+AI calls are seen when the app uses the libraries of OpenAI or Anthropic. Google Gemini, OpenAI Agents and LangChain are
+set up the same way but not tested yet. The cost of these calls is not known; LiteLLM is the only source that reports it.
+
 ### Anything else
 
 Any program that sends OpenTelemetry traces over HTTP as protobuf works; use the address

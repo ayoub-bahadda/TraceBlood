@@ -18,7 +18,7 @@ esac
 tag=$("$py" -c 'import sys, platform
 if sys.version_info < (3, 10): sys.exit(1)
 print("%d.%d-%s-%s" % (*sys.version_info[:2], platform.system().lower(), platform.machine()))' 2>/dev/null) || { say "$py is not Python 3.10 or newer, so the app runs without tracing"; exit 0; }
-home=${TRACEBLOOD_HOME:-$HOME/.traceblood}/python/$tag-2
+home=${TRACEBLOOD_HOME:-$HOME/.traceblood}/python/$tag-3
 # Apps often start together: one fetches, the others wait. A lock left by a crash is ignored in the end.
 waited=0
 mkdir -p "${home%/*}"
@@ -33,8 +33,10 @@ if [ ! -f "$home/ready" ]; then
     trap 'exit 1' INT TERM
     say "first run with Python ${tag%%-*}: fetching OpenTelemetry into $home"
     mkdir -p "$new/packages" "$new/start" || exit 0
-    set -- opentelemetry-distro opentelemetry-exporter-otlp-proto-http
-    for lib in fastapi starlette flask django aiohttp-client aiohttp-server tornado requests httpx urllib urllib3 grpc sqlalchemy sqlite3 psycopg psycopg2 asyncpg pymysql mysqlclient pymongo redis celery kafka-python pika botocore openai-v2; do set -- "$@" "opentelemetry-instrumentation-$lib"; done
+    # One minor version of the AI tracers together: each only works with its own helper package.
+    set -- opentelemetry-distro opentelemetry-exporter-otlp-proto-http opentelemetry-instrumentation-google-genai==1.4b0
+    for lib in openai anthropic openai-agents langchain; do set -- "$@" "opentelemetry-instrumentation-genai-$lib==1.4b0"; done
+    for lib in fastapi starlette flask django aiohttp-client aiohttp-server tornado requests httpx urllib urllib3 grpc sqlalchemy sqlite3 psycopg psycopg2 asyncpg pymysql mysqlclient pymongo redis celery kafka-python pika botocore; do set -- "$@" "opentelemetry-instrumentation-$lib"; done
     if "$py" -m pip --version >/dev/null 2>&1; then "$py" -m pip install -q --disable-pip-version-check --no-warn-conflicts --target "$new/packages" "$@" >&2 || fail=1
     elif command -v uv >/dev/null; then uv pip install -q --python "$py" --target "$new/packages" "$@" >&2 || fail=1
     else say "neither pip nor uv is available for $py"; fail=1; fi
