@@ -30,7 +30,9 @@ jobs:
 
       - name: Build for Linux
         if: runner.os == 'Linux'
-        run: make linux && mkdir -p build && cp build/linux/traceblood build/traceblood
+        run: |
+          make linux && mkdir -p build && cp build/linux/traceblood build/traceblood
+          for system in ubuntu:22.04 debian:12-slim; do docker run --rm -v "$PWD/build:/b:ro" $system /b/traceblood version; done
 
       - name: Build for macOS
         if: runner.os == 'macOS'
@@ -61,4 +63,4 @@ jobs:
         run: |
           (cd files && sha256sum *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
           notes=$(awk -v v="${GITHUB_REF_NAME#v}" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md)
-          gh release create "$GITHUB_REF_NAME" files/* --title "TraceBlood $GITHUB_REF_NAME" --notes "$notes"
+          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "TraceBlood $GITHUB_REF_NAME" --notes "$notes"
