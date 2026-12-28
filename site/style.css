@@ -146,3 +146,9 @@ dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 
 .go { background: var(--red); color: #0a0a0a; font-weight: 700; text-transform: uppercase; padding: 9px 20px; } .go:hover { background: var(--hot); } .go:disabled { opacity: .5; cursor: default; }
 .way details { border: 0; margin-top: 10px; } .way details > p { margin-top: 12px; } .way pre { margin: 8px 0 0; } .way > .gray { margin-top: 10px; } #head .go { display: inline-block; margin-top: 18px; } .way summary { display: list-item; list-style: revert; cursor: pointer; color: var(--soft); padding: 2px 0; } .way summary:hover { color: var(--white); } .way > p { max-width: 90ch; } .source > button { justify-self: end; align-self: start; }
 @media (max-width: 720px) { .gate { grid-template-columns: minmax(0, 1fr); } .go { justify-self: start; } }
+
+/* which flow the map shows */
+#views { display: flex; flex-wrap: wrap; gap: 14px 44px; margin-top: 22px; } #views .tabs { margin: 0; gap: 8px 18px; } #views .tabs button { padding-bottom: 5px; font-size: 14px; }
+#views [aria-pressed="true"] { color: var(--white); border-bottom: 3px solid var(--red); padding-bottom: 3px; } #views [aria-label="service"] button { text-transform: none; }
+.map button span { display: block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; } .map .sick small { color: var(--hot); }
+@media (max-width: 720px) { .map button span { max-width: 84px; } }

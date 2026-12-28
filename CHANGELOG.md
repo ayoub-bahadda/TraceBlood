@@ -4,6 +4,11 @@ Follows [Keep a Changelog](https://keepachangelog.com).
 
 ## [Unreleased]
 
+### Added
+- The first page draws the flow of everything that is linked, also of gateways whose calls are fetched: callers, gateway,
+  providers, models and tools.
+- It can show the last 24 hours, 7 days or 30 days, and a single service. Before, it was empty after 15 quiet minutes.
+
 ## [0.1.0] - 2026-12-27
 
 The first release. Early: for one person on one machine, and not for anything that matters yet.

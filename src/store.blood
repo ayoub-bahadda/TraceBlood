@@ -53,6 +53,7 @@ pub linear struct Store {
     calls: Facts
     requests: Facts
     tools: Facts
+    rolls: Rolls
 }
 
 @derive(std.Json, Eq) pub struct Taken { new: u64, repeated: u64 }
@@ -74,8 +75,12 @@ pub fn Store.open(dir: str, window: Window, now: u64) -> Store needs { std.sys.F
     let db = kv.KvDb.open(dir)?
     errdefer kv.KvDb.close_quiet(move db)
     let sums: Vec<Sum> = []
-    let from = key("t", padded(now.saturating_sub(RECENT)))
-    let _ = db.scan_each(.Some(from.view_of()), .Some(b"t0"), { _k, v => if read_json<Sum>(v) is .Some(x) { sums.push(x) } })?
+    let rolls = Rolls {}
+    let from = now.saturating_sub(RECENT)
+    let _ = db.scan_prefix_each(b"t/", { _k, v => if read_json<Sum>(v) is .Some(x) {
+        rolls.add(x)
+        if x.start >= from { sums.push(x) }
+    } })?
     let past: Vec<Incident> = []
     let _ = db.scan_prefix_each(b"i/", { _k, v => if read_json<Incident>(v) is .Some(x) { past.push(x) } })?
     past.reverse()
@@ -93,7 +98,7 @@ pub fn Store.open(dir: str, window: Window, now: u64) -> Store needs { std.sys.F
     let _ = db.scan_prefix_each(b"p/", { k, _v => waiting.push(std.bytes.to_str(k[2..k.len()]) ?? "") })?
     let live = Map.new<str, Live>()
     for t in waiting { live.insert(t.clone(), Live { spans: load_trace(db, t)?, first: now, last: now }) }
-    Store { db: move db, window, live: move live, sums: move sums, book: Map.new<str, str>(), incident: move incident, last_bad: now, past: move past, stored: 0, repeated: 0, calls: move calls, requests: move requests, tools: move tools }
+    Store { db: move db, window, live: move live, sums: move sums, book: Map.new<str, str>(), incident: move incident, last_bad: now, past: move past, stored: 0, repeated: 0, calls: move calls, requests: move requests, tools: move tools, rolls: move rolls }
 }
 
 /// Everything acknowledged is on disk already, so there is nothing to report here.
@@ -249,6 +254,7 @@ priv fn Store.settle(mut s: Store, now: u64) needs { std.sys.Fs } fails { kv.Err
             }
             batch.put(key("r", at).view_of(), std.bytes.of_str(std.json.encode(request)).view_of())
             s.requests.add(request)
+            s.rolls.add(sum)
             done.push(sum)
         } else if now < l.first + STUCK {
             // Its first span may still be on the way.
@@ -361,6 +367,7 @@ pub fn Store.forget(mut s: Store, keep: u64, now: u64) -> u64 needs { std.sys.Fs
     for k in calls { batch.delete(k.view_of()) }
     s.db.write_batch(batch)?
     let from = now.saturating_sub(keep * SEC)
+    s.rolls.forget(from)
     if s.calls.since(from) > 0 { s.calls.all = s.calls.all.slice(s.calls.since(from), s.calls.all.len()) }
     if s.tools.since(from) > 0 { s.tools.all = s.tools.all.slice(s.tools.since(from), s.tools.all.len()) }
     if s.requests.since(from) > 0 { s.requests.all = s.requests.all.slice(s.requests.since(from), s.requests.all.len()) }

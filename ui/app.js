@@ -9,7 +9,7 @@ const pct = (mille) => (mille >= 100 || mille % 10 === 0 ? Math.round(mille / 10
 const clock = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const when = (t) => new Date(t).toDateString() === new Date().toDateString() ? clock(t) : new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 const span = (from, to) => { const s = Math.max(0, Math.round((to - from) / 1000)); return s < 90 ? s + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : Math.round(s / 3600) + ' h' }
-const some = (n, one, many = one + 's') => n + ' ' + (n === 1 ? one : many)
+const some = (n, one, many = one + 's') => n + ' ' + (String(n) === '1' ? one : many)
 const ask = async (path) => { const r = await fetch(path); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || 'the server said ' + r.status); return r.json() }
 
 // ---------- where everything is ----------
@@ -37,15 +37,17 @@ function columns(nodes, links) {
 
 const map = $('map'), o = organ(map, 24, 10), labels = {}
 const scale = () => clamp(map.clientWidth / 900, .5, 1)
-const heart = (name) => !state.links.some((l) => l.to === name && l.from !== name)
-const size = (name) => heart(name) ? 46 : state.nodes.find((n) => n.name === name)?.kind === 'service' ? 17 : 21
+const kind = (name) => view.nodes.find((n) => n.name === name)?.kind
+/** Where requests come in: a service nobody calls, or a gateway, whose callers are only names. */
+const heart = (name) => kind(name) === 'gateway' || kind(name) !== 'caller' && !view.links.some((l) => l.to === name && l.from !== name)
+const size = (name) => heart(name) ? 46 : ['service', 'caller', 'tool'].includes(kind(name)) ? 17 : 21
 
 /** Works out places again only when a service or a call is new. */
 function arrange() {
-  const now = state.nodes.map((n) => n.name).sort().join() + state.links.map((l) => l.from + '>' + l.to).sort().join()
+  const now = view.nodes.map((n) => n.name).sort().join() + view.links.map((l) => l.from + '>' + l.to).sort().join()
   if (now === shape) return
   shape = now
-  const { full, row } = columns(state.nodes, state.links), most = Math.max(1, ...full.map((c) => c.length))
+  const { full, row } = columns(view.nodes, view.links), most = Math.max(1, ...full.map((c) => c.length))
   map.style.height = clamp(most * 118, 330, 760) + 'px'
   for (const n in spots) delete spots[n]
   full.forEach((c, i) => { for (const n of c) spots[n] = [full.length === 1 ? .5 : .08 + .84 * i / (full.length - 1), row[n] * .9 + .02] })
@@ -56,8 +58,8 @@ function arrange() {
 const ease = (key, to) => (warm[key] = key in warm && !calm.matches ? warm[key] + (to - warm[key]) * .08 : to)
 const wake = animate(map, (t) => {
   o.fit()
-  if (!state || !state.nodes.length) { o.draw([[o.w / 2, o.h / 2, 60 * (1 + .04 * thump(t / 2 % 1)), 0, 0]], [], t / 2 % 1); return }
-  const f = state.open?.finding, k = scale(), g = o.g, busy = !f && state.was_per_minute > 0 && state.per_minute > state.was_per_minute * 2
+  if (!state || !view.nodes.length) { o.draw([[o.w / 2, o.h / 2, 60 * (1 + .04 * thump(t / 2 % 1)), 0, 0]], [], t / 2 % 1); return }
+  const live = (timed || fitting()) === 'live', f = live ? state.open?.finding : null, k = scale(), g = o.g, busy = live && !f && state.was_per_minute > 0 && state.per_minute > state.was_per_minute * 2
   const u = calm.matches ? .5 : t / (f ? .95 : busy ? .55 : 1.25) % 1, at = (n) => [spots[n][0] * o.w, spots[n][1] * o.h]
   const names = Object.keys(spots), hurt = (n) => !!f && f.path.includes(n)
   const bulbs = names.map((n) => {
@@ -65,15 +67,15 @@ const wake = animate(map, (t) => {
     return [...at(n), size(n) * k * (1 + (heart(n) ? .05 : .03) * thump(u)) + ease('r' + n, cause ? 5 * k : 0), ease('h' + n, cause || hurt(n) ? 1 : 0), ease('c' + n, cause && f.ill === 'clot' ? 1 : 0)]
   })
   // While another page is shown, what is new has no place yet.
-  const vessels = state.links.filter((l) => l.from !== l.to && spots[l.from] && spots[l.to]).map((l) => {
+  const vessels = view.links.filter((l) => l.from !== l.to && spots[l.from] && spots[l.to]).map((l) => {
     const bad = hurt(l.from) && hurt(l.to), last = bad && l.to === f.cause
     return { ...l, bad, last, pts: o.path(at(l.from), at(l.to), [.5, 0, 0]), heat: ease('v' + l.from + l.to, bad ? 1 : 0), r: [(heart(l.from) ? 11 : 7) * k, ease('e' + l.from + l.to, last && f.ill === 'clot' ? 10 : 5) * k], soft: (heart(l.from) ? 24 : 12) * k + 2 }
   })
   o.draw(bulbs, vessels, u)
-  const top = Math.max(1, ...state.links.map((l) => l.per_minute))
+  const top = Math.max(1, ...view.links.map((l) => l.rate))
   vessels.forEach((v, line) => {
-    if (!v.per_minute) return
-    const clot = v.last && f.ill === 'clot', back = v.last && f.ill === 'bounce', n = Math.round((3 + (busy ? 20 : 9) * Math.sqrt(v.per_minute / top)) * (clot ? 2.2 : 1) * Math.max(k, .7))
+    if (!v.rate) return
+    const clot = v.last && f.ill === 'clot', back = v.last && f.ill === 'bounce', n = Math.round((3 + (busy ? 20 : 9) * Math.sqrt(v.rate / top)) * (clot ? 2.2 : 1) * Math.max(k, .7))
     for (let i = 0; i < n; i++) {
       let p = (i / n + chance(i, line) * .05 + t * (busy ? .32 : clot ? .05 : .16)) % 1
       if (clot) p = .93 * (1 - Math.pow(1 - p, 2.6))
@@ -97,7 +99,7 @@ addEventListener('resize', () => { place(); wake() })
 
 function place() {
   if (!state) return
-  const cause = state.open?.finding.cause
+  const cause = (timed || fitting()) === 'live' ? state.open?.finding.cause : ''
   for (const n in labels) {
     labels[n].style.left = spots[n][0] * 100 + '%'
     labels[n].style.top = `calc(${spots[n][1] * 100}% + ${size(n) * scale() + (n === cause ? 17 : 7)}px)`
@@ -107,46 +109,121 @@ function place() {
 const list = (items) => el('ul', { style: 'padding:0' }, ...items.map((x) => el('li', {}, x)))
 const links = (ids) => ids.flatMap((id, i) => [i ? '  ' : '', el('a', { href: '#/request/' + id }, id.slice(0, 8))])
 
+// ---------- which flow is shown ----------
+
+const PERIOD = { live: [0, 'live'], '24h': [24, 'last 24 hours'], '7d': [168, 'last 7 days'], '30d': [720, 'last 30 days'] }
+// `timed` and `chosen` are the time and the service that were asked for: '' for the shortest time with something in it, and for all services.
+let timed = '', chosen = '', linked = [], gates = [], flow = null, view = { nodes: [], links: [] }
+
+/** Live for whole requests, which can be watched. Lists of calls need more time to draw anything. */
+function fitting() {
+  const from = linked.filter((s) => !chosen || s.service === chosen), last = Math.max(0, ...from.map((s) => s.last)), ago = (state.now - last) / 36e5
+  if (state.open && !chosen || state.nodes.length && (!chosen || state.nodes.some((n) => n.name === chosen))) return 'live'
+  return ago < 24 ? '24h' : ago < 168 ? '7d' : '30d'
+}
+
+/** What leads to `name` or away from it. */
+function around(name, links) {
+  const seen = new Set([name])
+  for (const [from, to] of [['from', 'to'], ['to', 'from']]) { const next = [name]; while (next.length) { const n = next.pop(); for (const l of links) if (l[from] === n && !seen.has(l[to])) { seen.add(l[to]); next.push(l[to]) } } }
+  return seen
+}
+
+/** The nodes and links to draw, whatever they were read from. `rate` only compares links with each other. */
+function look(at) {
+  const listed = (n) => ({ ...n, p95: 0, small: !n.calls ? 'quiet' : n.failed >= 100 ? pct(n.failed) + ' errors' : ms(n.took), sick: n.failed >= 100 })
+  if (at !== 'live') { const d = flow?.key === at + '/' + chosen ? flow.data : { nodes: [], links: [] }; return { ...d, nodes: d.nodes.map(listed), links: d.links.map((l) => ({ ...l, rate: l.calls })) } }
+  const has = new Set(state.nodes.map((n) => n.name)), pairs = new Set(state.links.map((l) => l.from + '\n' + l.to))
+  const nodes = [...state.nodes.map((n) => ({ ...n, label: n.name, seen: true, small: !n.per_minute ? 'quiet' : n.failed >= 10 ? pct(n.failed) + ' errors' : ms(n.p95) })), ...state.lists.nodes.filter((n) => !has.has(n.name)).map(listed)]
+  const links = [...state.links.map((l) => ({ ...l, rate: l.per_minute })), ...state.lists.links.filter((l) => !pairs.has(l.from + '\n' + l.to)).map((l) => ({ ...l, rate: l.calls / 15 }))]
+  if (!chosen) return { nodes, links }
+  const near = around(chosen, links)
+  return { nodes: nodes.filter((n) => near.has(n.name)), links: links.filter((l) => near.has(l.from) && near.has(l.to)) }
+}
+
+/** Asks for the shown period again when it is another one or old. */
+async function freshen(at) {
+  const key = at + '/' + chosen
+  if (at === 'live' || flow?.key === key && Date.now() - flow.at < 10000) return
+  const now = Date.now(), data = await ask(`/api/flow?from=${now - PERIOD[at][0] * 36e5}&to=${now + 60000}&service=${encodeURIComponent(chosen)}`)
+  if (key !== (timed || fitting()) + '/' + chosen) return
+  flow = { key, data, at: now }; show()
+}
+
+function views(at) {
+  const box = $('views'), now = [at, chosen, ...linked.map((s) => s.service)].join('\n')
+  if (box.dataset.now === now) return
+  box.dataset.now = now
+  const button = (name, on, press) => el('button', { type: 'button', 'aria-pressed': String(on), onclick: () => { press(); show() } }, name)
+  const times = el('div', { className: 'tabs', role: 'group', 'aria-label': 'time' }, ...Object.keys(PERIOD).map((p) => button(p, p === at, () => { timed = p })))
+  const names = linked.map((s) => s.service)
+  // With another service, the time that fits it is chosen again.
+  box.replaceChildren(times, names.length > 1 ? el('div', { className: 'tabs', role: 'group', 'aria-label': 'service' }, button('all', !chosen, () => { chosen = ''; timed = '' }), ...names.map((n) => button(n, n === chosen, () => { chosen = n; timed = '' }))) : '')
+}
+
 function first() {
-  if (state.calls) {
-    $('head').replaceChildren(el('span', { className: 'stamp calm' }, 'connected'), el('h1', {}, `${some(state.calls, 'AI call')} so far.`), el('p', { className: 'soft' }, el('a', { href: '#/calls' }, 'see every call'), ', or ', el('a', { href: '#/boards/ai' }, 'cost and usage')),
-      el('p', { className: 'gray' }, 'this page draws whole requests through your services. a list of calls does not have those.'))
+  const cmd = 'traceblood run -- python app.py', g = gates[0]
+  if (g) {
+    const [said, how] = HOW[g.state](g)
+    $('head').replaceChildren(el('span', { className: 'stamp calm' }, 'waiting'), el('h1', {}, `no calls from ${g.name} yet.`), el('p', { className: how }, said), el('p', { className: 'gray' }, 'its flow is drawn here after the first call.'))
     return
   }
-  const cmd = 'traceblood run -- python app.py'
   $('head').replaceChildren(el('span', { className: 'stamp calm' }, 'waiting'), el('h1', {}, 'nothing connected yet.'), el('p', {}, el('a', { className: 'go', href: '#/connect' }, 'connect LiteLLM')), el('p', { className: 'soft', style: 'margin-top:26px' }, 'or watch a Python app. start it like this:'),
     el('pre', {}, cmd, ' ', el('button', { type: 'button', className: 'copy', onclick: (e) => { navigator.clipboard?.writeText(cmd); e.target.textContent = 'copied' } }, 'copy')), el('p', { className: 'gray' }, 'then use the app. what it does shows up here a few seconds later.'))
 }
 
+/** The top of the page when there is no live comparison to report. */
+function summary(at) {
+  const d = at === 'live' ? state.lists : flow?.key === at + '/' + chosen ? flow.data : null
+  const live = at === 'live' && !chosen, trouble = state.open?.finding
+  const what = d && [d.requests ? some(d.requests.toLocaleString('en'), 'request') : '', d.calls ? some(d.calls.toLocaleString('en'), 'AI call') : ''].filter(Boolean).join(' and ')
+  $('head').replaceChildren(el('span', { className: 'stamp calm' }, at === 'live' ? 'last 15 minutes' : PERIOD[at][1]),
+    el('h1', {}, !d ? 'looking…' : at === 'live' && chosen ? `the flow of ${chosen}.` : what ? `${what}${d.cost ? ', ' + money(d.cost) : ''}.` : 'nothing in this time.'),
+    d && !(at === 'live' && chosen) && what ? el('p', { className: 'soft' }, d.failed ? el('span', { className: 'hot' }, `${d.failed.toLocaleString('en')} failed. `) : 'none failed. ', `the last one was ${span(d.last, state.now)} ago.`) : '',
+    trouble && !live ? el('p', {}, el('button', { type: 'button', className: 'hot', onclick: () => { timed = ''; chosen = ''; show() } }, `${trouble.title} look at it`)) : '')
+}
+
 function show() {
-  const s = state, f = s.open?.finding
+  const s = state, at = timed || fitting()
   $('pulse').replaceChildren(lost ? el('span', { className: 'hot' }, 'the server is not answering') : s.nodes.length ? `${some(s.per_minute, 'request')} a minute` : '')
-  document.title = f ? `${f.cause || 'trouble'}: TraceBlood` : 'TraceBlood'
-  arrange(); place()
-  for (const h of ['map', 'facts', 'verdict']) $(h).hidden = false
-  if (!s.nodes.length) { first(); $('facts').textContent = ''; $('verdict').hidden = true; past(); return }
-  if (!s.nodes.some((n) => n.name === picked)) picked = ''
-  const shown = picked || f?.cause || s.nodes.find((n) => heart(n.name))?.name || s.nodes[0].name
-  for (const n of s.nodes) {
+  document.title = s.open ? `${s.open.finding.cause || 'trouble'}: TraceBlood` : 'TraceBlood'
+  for (const h of ['map', 'facts', 'verdict', 'views']) $(h).hidden = false
+  if (!linked.length && !s.nodes.length) { view = { nodes: [], links: [] }; arrange(); first(); $('views').hidden = true; $('facts').textContent = ''; $('verdict').hidden = true; past(); return }
+  freshen(at).catch(() => {})
+  view = look(at)
+  // Trouble elsewhere is only mentioned.
+  const f = at === 'live' && (!chosen || view.nodes.some((n) => n.name === s.open?.finding.service)) ? s.open?.finding : null
+  views(at); arrange(); place()
+  if (!view.nodes.some((n) => n.name === picked)) picked = ''
+  const shown = picked || (view.nodes.some((n) => n.name === f?.cause) ? f.cause : '') || view.nodes.find((n) => heart(n.name))?.name || view.nodes[0]?.name
+  for (const n of view.nodes) {
     const b = labels[n.name]
-    b.className = n.name === f?.cause ? 'cause' : ''
+    b.className = n.name === f?.cause ? 'cause' : n.sick ? 'sick' : ''
+    b.title = n.label
     b.setAttribute('aria-pressed', n.name === shown)
-    b.replaceChildren(n.name, el('small', {}, !n.per_minute ? 'quiet' : n.failed >= 10 ? pct(n.failed) + ' errors' : ms(n.p95)))
+    b.replaceChildren(el('span', {}, n.label), el('small', {}, n.small))
   }
-  const n = s.nodes.find((x) => x.name === shown), learning = s.before < 20
-  $('facts').replaceChildren(el('span', { className: n.name === f?.cause ? 'hot' : 'white' }, n.name + (n.version ? ' ' + n.version : '')), n.per_minute
-    ? `: ${some(n.per_minute, 'call')} a minute. 95% under ${ms(n.p95)}${n.was_p95 ? `, normally ${ms(n.was_p95)}` : ''}. errors ${pct(n.failed)}${n.was_p95 ? `, normally ${pct(n.was_failed)}` : ''}. ` : ': no calls right now. ',
-    el('a', { href: '#/requests/' + encodeURIComponent(n.name) }, 'its requests'))
+  const n = view.nodes.find((x) => x.name === shown), learning = s.before < 20
+  $('facts').replaceChildren(...(n ? about(n, at, f) : []))
+  $('verdict').hidden = !f
   if (f) {
     $('head').replaceChildren(el('span', { className: 'stamp' }, f.cause || 'unclear'), el('h1', {}, f.title), el('p', { className: 'soft' }, `${f.service} ${f.name}, since ${clock(s.open.since)}, for ${span(s.open.since, s.now)}`))
     $('verdict').replaceChildren(el('div', {}, el('h4', {}, 'why'), list(f.why), el('h4', { style: 'margin-top:18px' }, 'requests that show it'), el('p', {}, ...links(f.traces))),
       el('div', { className: 'out' }, el('h4', {}, 'ruled out'), list(f.out), el('h4', { style: 'margin-top:18px' }, 'confidence: ', el('span', { className: 'white' }, f.sure))))
-  } else {
+  } else if (at !== 'live' || chosen || !s.nodes.length) summary(at)
+  else {
     $('head').replaceChildren(el('span', { className: 'stamp calm' }, learning ? 'learning' : 'healthy'), el('h1', {}, learning ? 'getting to know what is normal.' : 'nothing is broken.'),
       el('p', { className: 'soft' }, learning ? `${s.before} of 20 requests seen so far. it can name causes after that.` : `compared with ${some(s.before, 'earlier request')}.`))
-    $('verdict').hidden = true
   }
   past()
+}
+
+/** The line about the chosen node. */
+function about(n, at, f) {
+  const name = el('span', { className: n.name === f?.cause ? 'hot' : 'white' }, n.label + (n.version ? ' ' + n.version : ''))
+  if (n.seen) return [name, n.per_minute ? `: ${some(n.per_minute, 'call')} a minute. 95% under ${ms(n.p95)}${n.was_p95 ? `, normally ${ms(n.was_p95)}` : ''}. errors ${pct(n.failed)}${n.was_p95 ? `, normally ${pct(n.was_failed)}` : ''}. ` : ': no calls right now. ', el('a', { href: '#/requests/' + encodeURIComponent(n.name) }, 'its requests')]
+  const to = n.only.length ? el('a', { href: '#/calls/' + encodeURIComponent(n.only.map((x) => 'is=' + encodeURIComponent(x)).join('&')) }, n.kind === 'caller' ? 'its calls' : 'calls through it') : ['caller', 'gateway', 'model', 'tool'].includes(n.kind) ? '' : el('a', { href: '#/requests/' + encodeURIComponent(n.name) }, 'its latest requests')
+  return [name, `: ${some(n.calls.toLocaleString('en'), n.kind === 'tool' ? 'use' : 'call')} in the ${at === 'live' ? 'last 15 minutes' : PERIOD[at][1]}. ${n.calls ? `${ms(n.took)} on average. errors ${pct(n.failed)}. ` : ''}${n.cost ? money(n.cost) + '. ' : ''}`, to]
 }
 
 function past() {
@@ -178,11 +255,13 @@ async function requests(service) {
 
 const callLink = (r) => r.trace.startsWith('litellm:') ? '#/call/' + encodeURIComponent(r.id) : '#/request/' + r.trace
 
-async function calls() {
+/** `only` is a part of a query, such as `is=model%3Aopus`. */
+async function calls(only = '') {
   const whole = (await ask('/api/sources')).some((s) => s.requests), page = $('page'), body = el('div', {}), bar = el('div', { className: 'tabs' })
-  page.replaceChildren(el('h1', {}, 'AI calls'), whole ? kinds('calls') : '', bar, body)
+  const of = new URLSearchParams(only).getAll('is').map((x) => x.slice(x.indexOf(':') + 1)).filter((x) => x !== 'not set').join(', ')
+  page.replaceChildren(el('h1', {}, only ? `AI calls of ${of || 'unknown callers'}` : 'AI calls'), only ? el('p', {}, el('a', { href: '#/calls' }, 'show all calls')) : whole ? kinds('calls') : '', bar, body)
   const load = async (more) => {
-    const rows = await ask(`/api/records?source=calls&from=0&to=${Date.now() + 60000}&limit=200${more}`), top = Math.max(1, ...rows.map((r) => r.took))
+    const rows = await ask(`/api/records?source=calls&from=0&to=${Date.now() + 60000}&limit=200${more}${only && '&' + only}`), top = Math.max(1, ...rows.map((r) => r.took))
     body.replaceChildren(...rows.map((r) => {
       const fill = el('i', { className: r.failed ? 'bad' : '' }); fill.style.width = r.took / top * 100 + '%'
       return el('a', { className: 'row line call', href: callLink(r) }, el('span', { className: 'gray' }, when(r.at / 1e6)), el('span', {}, r.model, ' ', r.failed ? el('span', { className: 'hot' }, r.error || 'failed') : el('span', { className: 'gray' }, [r.user, r.key].filter(Boolean).join(', '))),
@@ -270,7 +349,7 @@ addEventListener('hashchange', route)
 
 async function beat() {
   if (!document.hidden) {
-    try { state = await ask('/api/state'); lost = false } catch { lost = true }
+    try { [state, linked, gates] = await Promise.all([ask('/api/state'), ask('/api/sources'), ask('/api/gateways')]); lost = false } catch { lost = true }
     if (state) { if (!$('now').hidden) show(); else $('pulse').textContent = lost ? 'the server is not answering' : `${some(state.per_minute, 'request')} a minute` }
     else $('pulse').replaceChildren(el('span', { className: 'hot' }, 'the server is not answering'))
     if (!lost) { keepFresh(); sources().catch(() => {}) }

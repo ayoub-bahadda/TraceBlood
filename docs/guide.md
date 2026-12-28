@@ -109,15 +109,22 @@ Any program that sends OpenTelemetry traces over HTTP as protobuf works; use the
 
 ![An incident: the database is marked as the cause, with the reasons below](images/incident.webp)
 
-Each service, database and AI provider is an organ, and the vessels between them are calls. When requests get worse:
+Everything that is linked is drawn here. Each service, database and AI provider is an organ, and the vessels between them
+are calls. For a gateway whose calls are fetched, the map goes from who called it to the provider, the model, and the tools it ran.
+
+Choose the time, from **live** to 30 days, and one service or all of them. Without a choice, it is the shortest time with
+something in it. Click an organ for its calls, average time, errors and cost, and a link to them. Up to six callers, models and
+tools of a gateway are shown by name, and the rest are added up. Requests are counted by whole hours, except in live.
+
+When requests get worse:
 
 - the **cause** and the way to it turn bright red
 - the headline says what happened, for example "sqlite is answering slowly. web is waiting for it."
 - **why** lists the evidence, and **ruled out** what it is not
 - the requests that show the problem can be opened
 
-Earlier incidents stay listed. This page needs whole requests. With calls fetched from a gateway in the cloud, it only
-shows how many calls there are; use Dashboards and Requests instead.
+Earlier incidents stay listed. Causes are only named for whole requests. A list of calls fetched from a gateway shows where
+calls failed, not why the gateway got slow.
 
 ### Dashboards
 
@@ -220,6 +227,7 @@ The pages use this API, and scripts on the same machine can too. Times in querie
 | `GET /api/query?source=calls&measure=cost&by=model&from=…&to=…` | What a panel shows. Filter with `is=field:value` |
 | `GET /api/records?source=calls&from=…&to=…&limit=…` | Single calls or requests |
 | `GET`, `POST /api/gateways`, `DELETE /api/gateways/{name}` | Connected gateways, without their keys |
+| `GET /api/flow?from=…&to=…&service=…` | Who called whom in that time |
 | `GET /api/sources` | What is connected, and when it last sent something |
 | `GET`, `PUT /api/dashboards`, `DELETE /api/dashboards/{id}` | Saved dashboards |
 
@@ -318,6 +326,7 @@ compiled into one file.
 | `src/trace.blood` | Sums up a request: who spent the time, where failures began |
 | `src/cause.blood` | Finds the cause |
 | `src/fact.blood` | Answers what dashboards ask |
+| `src/flow.blood` | Draws who called whom over hours or days |
 | `src/store.blood` | Keeps everything on disk |
 | `src/connect.blood` | Fetches calls from LiteLLM |
 | `src/gates.blood` | Remembers connected gateways and keeps asking them |

@@ -22,6 +22,7 @@ priv const CALL: u32 = 18
 priv const GATES: u32 = 19
 priv const ADD_GATE: u32 = 20
 priv const DROP_GATE: u32 = 21
+priv const FLOW: u32 = 22
 
 pub const MAX_BODY: u64 = 16777216
 /// A small body can unpack to a huge one.
@@ -46,6 +47,8 @@ priv const MAX_UNPACKED: u64 = 67108864
     waiting: u64
     /// AI calls that are held.
     calls: u64
+    /// The latest AI calls that came as lists, over the time that counts as normal.
+    lists: Flow
 }
 @derive(std.Json) pub struct Row { trace: str, service: str, name: str, at: u64, took: u64, failed: bool, spans: u64, error: str }
 @derive(std.Json) pub struct Step { id: str, parent: str, service: str, version: str, name: str, kind: str, peer: str, from: u64, took: u64, failed: bool, error: str, attrs: Vec<Attr> }
@@ -62,6 +65,7 @@ pub shareable service Keeper {
     fn answer(source: str, ask: Ask) -> Answer
     fn records(source: str, ask: Ask, sort: str, limit: u64) -> Vec<Fact>
     fn sources() -> Vec<Source>
+    fn flow(service: str, from: u64, to: u64) -> Flow
     fn boards() -> Vec<Dashboard> fails { kv.Error }
     fn save_board(d: Dashboard) fails { kv.Error }
     fn drop_board(id: str) fails { kv.Error }
@@ -110,6 +114,7 @@ pub fn Store.state(s: Store, now: u64) -> State {
         now: now / 1000000, nodes, links, before: old.len(), per_minute: per_minute(new.len(), new, s.window.now + 3, now), was_per_minute: pace(old) * 60 / 1000
         open: if s.incident is .Some(i) { .Some(case_of(i)) } else { .None }
         past: s.past.map({ i => case_of(i) }), spans: s.stored, repeated: s.repeated, waiting: s.live.len(), calls: s.calls.all.len()
+        lists: list_flow(s.calls, s.tools, now.saturating_sub(s.window.before * 1000000000), now)
     }
 }
 
@@ -223,6 +228,7 @@ pub layer KeepOnDisk(dir: str, window: Window): Keeper needs { std.sys.Fs, std.s
     fn records(source: str, ask: Ask, sort: str, limit: u64) -> Vec<Fact> {
         std.sync.Shared.with_mutex(store, { mut s => if source == "requests" { s.requests.list(ask, sort, limit) } else { s.calls.list(ask, sort, limit) } })
     }
+    fn flow(service: str, from: u64, to: u64) -> Flow { std.sync.Shared.with_mutex(store, { mut s => flow(s.rolls, s.calls, s.tools, service, from, to) }) }
     fn sources() -> Vec<Source> { std.sync.Shared.with_mutex(store, { mut s => s.sources() }) }
     fn boards() -> Vec<Dashboard> fails { kv.Error } {
         let r: Result<Vec<Dashboard>, kv.Error> = std.sync.Shared.with_mutex(store, { mut s => boards_of(s) })
@@ -351,6 +357,7 @@ pub layer Web: http.App needs { Keeper, Gates } {
         b.add(.Get, "/api/query", QUERY)?
         b.add(.Get, "/api/records", RECORDS)?
         b.add(.Get, "/api/sources", SOURCES)?
+        b.add(.Get, "/api/flow", FLOW)?
         b.add(.Post, "/api/calls", CALLS)?
         b.add(.Get, "/api/calls", CALL)?
         b.add(.Get, "/api/dashboards", BOARDS)?
@@ -386,6 +393,10 @@ pub layer Web: http.App needs { Keeper, Gates } {
                 http.Response.json(200, Keeper.answer(asked_for(req, "source"), ask))
             }
             RECORDS => http.Response.json(200, Keeper.records(asked_for(req, "source"), ask_of(req), asked_for(req, "sort"), std.num.clamp<u64>(asked_number(req, "limit", 100), 1, 1000)))
+            FLOW => {
+                let ask = ask_of(req)
+                http.Response.json(200, Keeper.flow(asked_for(req, "service"), ask.from, ask.to))
+            }
             SOURCES => http.Response.json(200, Keeper.sources())
             CALLS => ingest_calls(req)
             CALL => try {

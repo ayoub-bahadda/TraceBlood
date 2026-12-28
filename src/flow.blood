@@ -1,0 +1,226 @@
+/// Who called whom over hours or days, for everything that is linked: from whole requests, and from lists
+/// of AI calls, which only say who asked which gateway for which model.
+namespace traceblood
+
+priv const HOUR: u64 = 3600000000000
+/// Callers, models and tools of one gateway that are shown by name. The rest are added up.
+priv const NAMED: u64 = 6
+
+/// One hour of requests to one service, added up, so that a month doesn't have to be read from disk.
+pub struct Roll {
+    hour: u64
+    service: str
+    requests: u64 = 0
+    failed: u64 = 0
+    last: u64 = 0
+    parts: Vec<Part> = []
+    edges: Vec<Edge> = []
+}
+
+/// By hour.
+pub struct Rolls { all: Vec<Roll> = [] }
+
+pub fn Rolls.add(mut r: Rolls, s: Sum) {
+    let hour = s.start / HOUR
+    // Nearly always the newest hour.
+    let i = r.all.len()
+    let found = false
+    while i > 0 && r.all[i - 1].hour >= hour {
+        i -= 1
+        if r.all[i].hour == hour && r.all[i].service == s.service {
+            found = true
+            break
+        }
+    }
+    if !found {
+        while i < r.all.len() && r.all[i].hour <= hour { i += 1 }
+        r.all.insert(i, Roll { hour, service: s.service.clone() }) ?? ()
+    }
+    r.all[i].requests += 1
+    if s.failed { r.all[i].failed += 1 }
+    r.all[i].last = std.num.max<u64>(r.all[i].last, s.start + s.dur)
+    for p in s.parts {
+        let k = r.all[i].parts.find_index({ x => x.node == p.node }) ?? r.all[i].parts.len()
+        if k == r.all[i].parts.len() { r.all[i].parts.push(Part { node: p.node.clone(), kind: p.kind.clone() }) }
+        if p.kind == "service" { r.all[i].parts[k].kind = "service" }
+        r.all[i].parts[k].calls += p.calls
+        r.all[i].parts[k].failed += p.failed
+        r.all[i].parts[k].dur += p.dur
+    }
+    for e in s.edges {
+        let k = r.all[i].edges.find_index({ x => x.from == e.from && x.to == e.to }) ?? r.all[i].edges.len()
+        if k == r.all[i].edges.len() { r.all[i].edges.push(Edge { from: e.from.clone(), to: e.to.clone() }) }
+        r.all[i].edges[k].calls += e.calls
+        r.all[i].edges[k].failed += e.failed
+    }
+}
+
+/// Drops the hours that ended before `t`.
+pub fn Rolls.forget(mut r: Rolls, t: u64) { r.all.retain { x => (x.hour + 1) * HOUR > t } }
+
+/// A place that calls pass through. Failures are per thousand, the time is the average in microseconds.
+@derive(std.Json, Eq) pub struct Place {
+    /// Tells apart an API key and a service of the same name.
+    name: str = ""
+    label: str = ""
+    /// As in `Part`, or `caller`, `gateway`, `model`, `tool`.
+    kind: str = ""
+    calls: u64 = 0
+    failed: u64 = 0
+    took: u64 = 0
+    /// Billionths of a dollar.
+    cost: u64 = 0
+    /// Filters that find its AI calls, `field:value`.
+    only: Vec<str> = []
+}
+
+@derive(std.Json, Eq) pub struct Way { from: str = "", to: str = "", calls: u64 = 0 }
+
+@derive(std.Json, Eq) pub struct Flow {
+    nodes: Vec<Place> = []
+    links: Vec<Way> = []
+    /// Whole requests, and AI calls that came as a list.
+    requests: u64 = 0
+    calls: u64 = 0
+    failed: u64 = 0
+    cost: u64 = 0
+    /// When the newest one ended, in milliseconds; 0 if there is none.
+    last: u64 = 0
+}
+
+priv struct Draft { flow: Flow = Flow {}, at: Map<str, u64>, ways: Map<str, u64> }
+
+priv fn Draft.visit(mut d: Draft, stop: Place) {
+    let i = d.at.lookup(stop.name) ?? d.flow.nodes.len()
+    if i == d.flow.nodes.len() {
+        d.at.insert(stop.name.clone(), i)
+        d.flow.nodes.push(Place { calls: 0, failed: 0, took: 0, cost: 0, ..stop.clone() })
+    }
+    // Whole numbers for now; `finish` makes shares and averages of them.
+    d.flow.nodes[i].calls += stop.calls
+    d.flow.nodes[i].failed += stop.failed
+    d.flow.nodes[i].took += stop.took
+    d.flow.nodes[i].cost += stop.cost
+}
+
+priv fn Draft.go(mut d: Draft, from: str, to: str, calls: u64) {
+    let k = "$from\n$to"
+    let i = d.ways.lookup(k) ?? d.flow.links.len()
+    if i == d.flow.links.len() {
+        d.ways.insert(k, i)
+        d.flow.links.push(Way { from: from.clone(), to: to.clone() })
+    }
+    d.flow.links[i].calls += calls
+}
+
+/// Whether `f` was read from a trace, whose request says more: those ids have 32 digits.
+priv fn Fact.traced(f: Fact) -> bool { f.trace.len() == 32 }
+
+/// Whether the gateway itself said no, so that no provider was asked.
+pub fn Fact.stopped(f: Fact) -> bool { f.failed && (f.provider.is_empty() || f.error.starts_with("BudgetExceededError") || f.error[0..f.error.find(":") ?? f.error.len()].contains("ProxyException")) }
+
+/// Who made the call, as well as the list tells: an API key stands for a program, so it goes first.
+priv fn Fact.caller(f: Fact) -> str { if !f.key.is_empty() { f.key.clone() } else if !f.user.is_empty() { f.user.clone() } else { "unknown caller" } }
+
+/// Adds up the calls by `service`, `group` and name.
+priv fn tally(mut n: Map<str, u64>, f: Fact, group: str, name: str) { let _ = n.update_or_insert("$group\n${f.service}\n$name", { => 1u64 }, { mut c => c += 1 }) }
+
+/// The names in `n` that are shown, which are the most used ones of each gateway and group.
+priv fn busiest(n: Map<str, u64>) -> Set<str> {
+    let all: Vec<(str, u64)> = []
+    n.for_each({ k, c => all.push((k.clone(), c)) })
+    all.sort_by({ a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } })
+    let used = Map.new<str, u64>()
+    let out = Set.new<str>()
+    for x in all {
+        let group = x.0[0..x.0.rfind("\n") ?? 0].clone()
+        let i = used.lookup(group) ?? 0
+        if i < NAMED { let _ = out.insert(x.0.clone()) }
+        used.insert(group, i + 1)
+    }
+    out
+}
+
+/// The stop of `f` in `group`, or the one for all that are not shown by name.
+priv fn stop_of(named: Set<str>, f: Fact, group: str, name: str, move only: Vec<str>) -> Place {
+    let one = Place { kind: group.clone(), calls: 1, failed: if f.failed { 1 } else { 0 }, took: f.took / 1000, cost: f.cost }
+    if named.contains("$group\n${f.service}\n$name") { Place { name: "$group/$name", label: name.clone(), only, ..one } } else { Place { name: "$group//${f.service}", label: "other ${group}s", only: [], ..one } }
+}
+
+/// Adds what lists of calls tell: caller, gateway, provider, model, and the tools a gateway ran.
+priv fn Draft.lists(mut d: Draft, calls: Facts, tools: Facts, service: str, from: u64, to: u64) {
+    let n = Map.new<str, u64>()
+    for i in calls.since(from)..calls.since(to) {
+        let f = calls.all[i]
+        if f.traced() || (!service.is_empty() && f.service != service) { continue }
+        tally(mut n, f, "caller", f.caller())
+        if !f.stopped() { tally(mut n, f, "model", f.model) }
+    }
+    for i in tools.since(from)..tools.since(to) {
+        let f = tools.all[i]
+        if service.is_empty() || f.service == service { tally(mut n, f, "tool", f.tool) }
+    }
+    let named = busiest(n)
+    for i in calls.since(from)..calls.since(to) {
+        let f = calls.all[i]
+        if f.traced() || (!service.is_empty() && f.service != service) { continue }
+        d.flow.calls += 1
+        if f.failed { d.flow.failed += 1 }
+        d.flow.cost += f.cost
+        d.flow.last = std.num.max<u64>(d.flow.last, (f.at + f.took) / 1000000)
+        let who: Vec<str> = if !f.key.is_empty() { ["key:${f.key}"] } else { ["key:not set", if f.user.is_empty() { "user:not set" } else { "user:${f.user}" }] }
+        let caller = stop_of(named, f, "caller", f.caller(), who)
+        let one = Place { calls: 1, failed: caller.failed, took: caller.took, cost: caller.cost }
+        d.visit(caller)
+        d.visit(Place { name: f.service.clone(), label: f.service.clone(), kind: "gateway", only: ["service:${f.service}"], ..one.clone() })
+        d.go(caller.name, f.service, 1)
+        if f.stopped() { continue }
+        let provider = if f.provider.is_empty() { "unknown provider" } else { f.provider.clone() }
+        let model = stop_of(named, f, "model", f.model, ["model:${f.model}"])
+        d.visit(Place { name: provider.clone(), label: provider.clone(), kind: "ai", only: ["provider:${if f.provider.is_empty() { "not set" } else { provider.clone() }}"], ..one })
+        d.go(f.service, provider, 1)
+        d.visit(model)
+        d.go(provider, model.name, 1)
+    }
+    for i in tools.since(from)..tools.since(to) {
+        let f = tools.all[i]
+        if !service.is_empty() && f.service != service { continue }
+        let tool = stop_of(named, f, "tool", f.tool, [])
+        d.visit(tool)
+        // Its call may have been before `from`.
+        if !d.at.contains(f.service) { d.visit(Place { name: f.service.clone(), label: f.service.clone(), kind: "gateway", only: ["service:${f.service}"] }) }
+        d.go(f.service, tool.name, 1)
+    }
+}
+
+priv fn Draft.finish(move d: Draft) -> Flow {
+    let out = d.flow
+    for p in mut out.nodes {
+        let n = std.num.max<u64>(p.calls, 1)
+        p.failed = (p.failed * 1000 + n / 2) / n
+        p.took = p.took / n
+    }
+    out
+}
+
+/// What came as lists from `from` up to `to`.
+pub fn list_flow(calls: Facts, tools: Facts, from: u64, to: u64) -> Flow {
+    let d = Draft { at: Map.new<str, u64>(), ways: Map.new<str, u64>() }
+    d.lists(calls, tools, "", from, to)
+    d.finish()
+}
+
+/// Everything from `from` up to `to`, or only what was asked of `service`. Requests count by whole hours.
+pub fn flow(rolls: Rolls, calls: Facts, tools: Facts, service: str, from: u64, to: u64) -> Flow {
+    let d = Draft { at: Map.new<str, u64>(), ways: Map.new<str, u64>() }
+    for r in rolls.all {
+        if (r.hour + 1) * HOUR <= from || r.hour * HOUR >= to || (!service.is_empty() && r.service != service) { continue }
+        d.flow.requests += r.requests
+        d.flow.failed += r.failed
+        d.flow.last = std.num.max<u64>(d.flow.last, r.last / 1000000)
+        for p in r.parts { d.visit(Place { name: p.node.clone(), label: p.node.clone(), kind: p.kind.clone(), calls: p.calls, failed: p.failed, took: p.dur / 1000 }) }
+        for e in r.edges { d.go(e.from, e.to, e.calls) }
+    }
+    d.lists(calls, tools, service, from, to)
+    d.finish()
+}

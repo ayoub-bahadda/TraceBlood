@@ -47,3 +47,7 @@ Newest last. Each says what was chosen, and what would change our mind.
     and is different on every system. The page can set a key and never read one.
 27. **What a gateway has told us is remembered,** and asking goes on from there. Asking for the last 15 minutes missed
     everything that happened while a laptop slept.
+28. **Lists of calls are drawn as a flow too.** (28 Dec 2026) After connecting only a LiteLLM, the first page was empty. Its log
+    knows the caller, provider, model and tools, which is a map, but not one to find causes in.
+29. **A call that the gateway refused ends at the gateway.** Over budget or not allowed, no provider was asked, so none is blamed.
+30. **Requests are added up by the hour for longer times,** built from disk at the start. A month is too much to read for each look.

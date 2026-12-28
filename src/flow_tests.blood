@@ -1,0 +1,72 @@
+namespace traceblood
+
+priv const H: u64 = 3600000000000
+
+priv fn asked_by(i: u64, key: str, model: str) -> Fact {
+    Fact { trace: "litellm:gate", id: "$i", at: T0 + i, took: 2000000, service: "gate", key: key.clone(), provider: "vertex_ai", model: model.clone(), cost: 5, priced: true }
+}
+
+priv fn stop(f: Flow, name: str) -> Place { f.nodes.find({ n => n.name == name }) ?? Place {} }
+priv fn way(f: Flow, from: str, to: str) -> u64 { if f.links.find({ l => l.from == from && l.to == to }) is .Some(l) { l.calls } else { 0 } }
+
+test "a list of calls is drawn from the caller to the model, with the tools beside it" {
+    let calls = Facts {}
+    calls.add(asked_by(1, "shop", "sonnet"))
+    calls.add(asked_by(2, "shop", "haiku"))
+    calls.add(Fact { user: "ann", ..asked_by(3, "", "sonnet") })
+    let tools = Facts {}
+    tools.add(Fact { trace: "litellm:gate", id: "t", at: T0 + 2, took: 4000000, service: "gate", tool: "search" })
+    let f = list_flow(calls, tools, T0, T0 + 10)
+    assert f.calls == 3 && f.requests == 0 && f.failed == 0 && f.cost == 15 && f.last == (T0 + 2000003) / 1000000
+    assert way(f, "caller/shop", "gate") == 2 && way(f, "caller/ann", "gate") == 1 && way(f, "gate", "vertex_ai") == 3
+    assert way(f, "vertex_ai", "model/sonnet") == 2 && way(f, "gate", "tool/search") == 1
+    assert stop(f, "gate").kind == "gateway" && stop(f, "gate").took == 2000 && stop(f, "caller/shop").cost == 10
+    assert stop(f, "caller/ann").only == ["key:not set", "user:ann"]
+    assert list_flow(calls, tools, T0 + 20, T0 + 30) == Flow {}
+}
+
+test "a call the gateway refused is not a failure of the provider" {
+    let calls = Facts {}
+    calls.add(asked_by(1, "shop", "sonnet"))
+    calls.add(Fact { failed: true, error: "BudgetExceededError: Budget has been exceeded!", ..asked_by(2, "shop", "sonnet") })
+    calls.add(Fact { failed: true, provider: "", error: "ModelAccessDeniedProxyException: no", ..asked_by(3, "shop", "opus") })
+    let f = list_flow(calls, Facts {}, T0, T0 + 10)
+    assert stop(f, "gate").failed == 667 && stop(f, "vertex_ai").failed == 0 && way(f, "gate", "vertex_ai") == 1 && stop(f, "model/opus") == Place {}
+    // One that the provider answered with an error is.
+    calls.add(Fact { failed: true, error: "BadRequestError: Vertex said ProxyException", ..asked_by(4, "shop", "sonnet") })
+    assert stop(list_flow(calls, Facts {}, T0, T0 + 10), "vertex_ai").failed == 500
+}
+
+test "many callers are added up, none is lost" {
+    let calls = Facts {}
+    for i in 0..10u64 { for k in 0..i + 1 { calls.add(asked_by(i * 100 + k, "key$i", "m")) } }
+    let f = list_flow(calls, Facts {}, T0, T0 + 5000)
+    let sum: u64 = 0
+    for n in f.nodes { if n.kind == "caller" { sum += n.calls } }
+    assert sum == 55 && stop(f, "caller//gate").calls == 1 + 2 + 3 + 4 && stop(f, "caller//gate").label == "other callers"
+}
+
+test "requests of days ago are still drawn, one service at a time if wanted, and after a restart" {
+    provide { std.sys.MemFs } {
+        {
+            let s = Store.open("/data", wide(), T0)?
+            defer Store.close(move s)
+            let _ = s.take(request(1, 0, Shop {}), T0)?
+            let _ = s.take_calls([asked_by(1, "shop", "sonnet"), Fact { trace: "0123456789abcdef0123456789abcdef", ..asked_by(2, "seen", "sonnet") }])?
+            s.tick(T0 + 5000000000)?
+        }
+        let t = Store.open("/data", wide(), T0 + 50 * H)?
+        defer Store.close(move t)
+        assert t.sums.is_empty()
+        let all = flow(t.rolls, t.calls, t.tools, "", T0 - H, T0 + 50 * H)
+        // The call that was read from a trace is part of a request, not counted again.
+        assert all.requests == 1 && all.calls == 1 && way(all, "web", "checkout") > 0 && way(all, "caller/shop", "gate") == 1
+        let web = flow(t.rolls, t.calls, t.tools, "web", T0 - H, T0 + 50 * H)
+        assert web.calls == 0 && web.requests == 1 && stop(web, "web").kind == "service" && stop(web, "gate") == Place {}
+        let gate = flow(t.rolls, t.calls, t.tools, "gate", T0 - H, T0 + 50 * H)
+        assert gate.requests == 0 && gate.calls == 1 && stop(gate, "web") == Place {}
+        assert flow(t.rolls, t.calls, t.tools, "", T0 + 10 * H, T0 + 50 * H) == Flow {}
+        let _ = t.forget(3600, T0 + 50 * H)?
+        assert t.rolls.all.is_empty()
+    }
+}
