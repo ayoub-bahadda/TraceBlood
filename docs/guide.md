@@ -3,7 +3,7 @@
 TraceBlood shows what your AI calls cost and who makes them, and names the cause when a service gets slow or fails.
 This guide covers the problem, the solution, how to set it up, how to use it, how it works inside, and what it can't do.
 
-Version 0.1.0, early. For one person on one machine.
+Version 0.2.0, early. For one person on one machine.
 
 ## 1. In short
 

@@ -1,6 +1,6 @@
 Package {
     name: "traceblood"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.21"
     entry: "traceblood.main"
     src: "src"

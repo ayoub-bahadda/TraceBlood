@@ -4,6 +4,8 @@ Follows [Keep a Changelog](https://keepachangelog.com).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 - The first page draws the flow of everything that is linked, also of gateways whose calls are fetched: callers, gateway,
   providers, models and tools.
